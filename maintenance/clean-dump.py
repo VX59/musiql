@@ -1,8 +1,10 @@
-from sqlalchemy.future import select
-from database.models import MusiqlRepository
-from database.db import get_session
 import asyncio
 import os
+
+from sqlalchemy.future import select
+
+from database.db import get_session
+from database.models import MusiqlRepository
 
 
 def get_diff(db_uris: list):

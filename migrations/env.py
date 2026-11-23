@@ -1,13 +1,10 @@
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
-
 from alembic import context
-
-from settings import get_settings, Settings
+from sqlalchemy import engine_from_config, pool
 
 from database.models import Base  # adjust import
+from settings import Settings, get_settings
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

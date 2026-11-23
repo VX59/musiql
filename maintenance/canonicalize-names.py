@@ -1,7 +1,9 @@
-from sqlalchemy import update, func
-from database.models import MusiqlRepository
-from database.db import async_session
 import asyncio
+
+from sqlalchemy import func, update
+
+from database.db import async_session
+from database.models import MusiqlRepository
 
 
 async def canonicalize_names():

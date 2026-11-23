@@ -1,5 +1,5 @@
 import dataclasses
-from typing import Any, Optional
+from typing import Any
 
 
 @dataclasses.dataclass
@@ -84,12 +84,11 @@ class spotify_album:
     artists: list[spotify_artist]
     external_urls: dict
     total_tracks: int
-    ...
     is_playable: bool = True
-    tracks: Optional[dict] = None
-    copyrights: Optional[list] = None
-    external_ids: Optional[dict] = None
-    genres: Optional[list] = None
+    tracks: dict | None = None
+    copyrights: list | None = None
+    external_ids: dict | None = None
+    genres: list | None = None
 
     @classmethod
     def create_from_dict(cls, album: dict):

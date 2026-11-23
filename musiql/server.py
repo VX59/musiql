@@ -1,12 +1,13 @@
 import os
 
+import uvicorn
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from musiql_api.musiql_api import musiql_api_router
-from musiql_api.user_management_api import user_management_router
+
 from musiql_api.add_music_request_api import upload_job_router
 from musiql_api.model_visualization_api import model_visualization_router
-import uvicorn
+from musiql_api.musiql_api import musiql_api_router
+from musiql_api.user_management_api import user_management_router
 
 app = FastAPI()
 

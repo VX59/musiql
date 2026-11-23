@@ -1,9 +1,10 @@
-from pydantic_settings import BaseSettings
-from functools import lru_cache
 import json
 import os
+from functools import lru_cache
+
 import boto3
 from botocore.config import Config
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
@@ -15,8 +16,12 @@ class Settings(BaseSettings):
     musiql_api_url: str
     jwt_secret_key: str
 
-    aws_region: str = "us-east-2"
-    s3_bucket: str = "musiql-s3-bucket"
+    aws_region: str = "garage"
+    aws_access_key_id: str
+    aws_secret_access_key: str
+    aws_endpoint_url: str
+    aws_public_endpoint_url: str | None = None
+    s3_bucket: str = "musiql"
 
     spotify_client_id: str
     spotify_client_secret: str
@@ -52,27 +57,4 @@ def get_secret():
 
 @lru_cache
 def get_settings() -> Settings:
-    env = os.getenv("ENV", "localhost")
-    print("ENV:", env)
-
-    if env != "localhost":
-        secret = get_secret()
-        if secret is None:
-            raise Exception("unable to fetch secrets")
-
-        sensitive_fields = {
-            "db_user",
-            "db_password",
-            "db_domain",
-            "jwt_secret_key",
-            "spotify_client_id",
-            "spotify_client_secret",
-            "musiql_api_url",
-        }
-        sensitive = {k: v for k, v in secret.items() if k in sensitive_fields}
-        print("DEBUG: passing to Settings:", sensitive)
-        return Settings(**sensitive)
-
-    else:
-        print("Not deployed")
-        return Settings()
+    return Settings()

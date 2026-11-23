@@ -1,7 +1,7 @@
-from sqlalchemy.orm import declarative_base, Mapped, mapped_column
-from sqlalchemy import DateTime, func, ForeignKey
 from datetime import datetime, timezone
-from typing import Optional
+
+from sqlalchemy import DateTime, ForeignKey, func
+from sqlalchemy.orm import Mapped, declarative_base, mapped_column
 
 Base = declarative_base()
 
@@ -134,5 +134,5 @@ class UploadJobs(Base):
     )
     name: Mapped[str] = mapped_column(nullable=True)
     association: Mapped[str] = mapped_column(nullable=True)
-    err_msg: Mapped[Optional[str]] = mapped_column(nullable=True)
+    err_msg: Mapped[str | None] = mapped_column(nullable=True)
     retry: Mapped[bool] = mapped_column(nullable=False, server_default="false")

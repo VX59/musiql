@@ -1,32 +1,33 @@
 import os
-import requests
 import pickle
 
-from fastapi import APIRouter, HTTPException, status, Depends
+import requests
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy.orm import sessionmaker
 from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
+
+from authtoken_api import get_current_user
+from boto3_tools import S3, get_S3
+from database.db import get_session
 from database.models import (
-    UploadJobs,
+    Artists,
     MusiqlRepository,
     RecordArtistAssociation,
-    Artists,
+    UploadJobs,
 )
-from authtoken_api import get_current_user
-
+from settings import Settings, get_settings
 from utility import (
-    SourceTypes,
-    JobTypes,
     JobStatus,
+    JobTypes,
+    SourceTypes,
+    load_codes,
     make_uri,
     retry,
-    load_codes,
     timer_log,
 )
-from database.db import get_session
-from boto3_tools import S3, get_S3
-from settings import Settings, get_settings
-from .data_models import spotify_item, spotify_playlist, spotify_album
+
+from .data_models import spotify_album, spotify_item, spotify_playlist
 
 settings: Settings = get_settings()
 

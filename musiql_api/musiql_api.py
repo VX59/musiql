@@ -1,30 +1,32 @@
-from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException, status, Depends
-from settings import Settings, get_settings
-from database.db import get_session
-from boto3_tools import S3, get_S3
-from fastapi.responses import HTMLResponse, JSONResponse
-from database.models import (
-    MusiqlRepository,
-    MusiqlHistory,
-    Users,
-    UserLirbary,
-    Models,
-    Artists,
-    Albums,
-    RecordArtistAssociation,
-    AlbumArtistAssociation,
-)
-from utility import timer_log
-from sqlalchemy import update, or_, Select, delete
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.future import select
-from datetime import datetime, timezone
-from .models_api import GraphAMP, get_recommendation_api
-from typing import List, Optional
-from enum import Enum
-from authtoken_api import get_current_user
 import asyncio
+from datetime import datetime, timezone
+from enum import Enum
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+from sqlalchemy import Select, delete, or_, update
+from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
+
+from authtoken_api import get_current_user
+from boto3_tools import S3, get_S3
+from database.db import get_session
+from database.models import (
+    AlbumArtistAssociation,
+    Albums,
+    Artists,
+    Models,
+    MusiqlHistory,
+    MusiqlRepository,
+    RecordArtistAssociation,
+    UserLirbary,
+    Users,
+)
+from settings import Settings, get_settings
+from utility import timer_log
+
+from .models_api import GraphAMP, get_recommendation_api
 
 musiql_api_router = APIRouter()
 
@@ -102,13 +104,22 @@ async def select_song(search_term, session_maker: sessionmaker = Depends(get_ses
 
 class QueryLang(str, Enum):
     library = "library"
+    play = "play"
     album = "album"
 
 
-def parse_search_query(search_term: str, user_id) -> Optional[Select]:
-    command = search_term[1:] if search_term.split(" ")[0][0] == "@" else None
+def parse_search_query(search_term: str, user_id) -> Select | None:
+    words = search_term.split(" ")
+    if words[0][0] == "/":
+        command = words[0][1:]
+    else:
+        command = None
     print(command)
     stmt = None
+
+    match command:
+        case QueryLang.play:
+            search_term = " ".join(words[1:])
 
     match command:
         case QueryLang.library:
@@ -243,10 +254,19 @@ async def advanced_search_songs(
     }
 
     response["num_results"] = len(response["results"])
+    print(len(records))
+    if len(records) == 1:
+        if payload.history_id > 0:
+            await update_duration(
+                payload.history_id, payload.duration_played, session_maker=session_maker
+            )
 
-    if len(records) == 1 and payload.history_id > 0:
-        await update_duration(
-            payload.history_id, payload.duration_played, session_maker=session_maker
+    if command == QueryLang.play:
+        return await serve_record(
+            record_uris[0],
+            session_maker=session_maker,
+            user_id=user_id,
+            s3_service=get_S3(),
         )
 
     return response
@@ -357,7 +377,7 @@ async def sample_song(
                 None, get_recommendation_api, model_uri
             )
 
-        states: List[str] = recommendation_api.preempt(uri)
+        states: list[str] = recommendation_api.preempt(uri)
         if not states:
             return []
 

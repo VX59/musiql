@@ -1,10 +1,12 @@
-FROM python:3.10-slim
+FROM rust:slim-bookworm AS librespot
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config libssl-dev libpulse-dev && rm -rf /var/lib/apt/lists/*
+RUN cargo install librespot --locked --no-default-features --features "pulseaudio-backend native-tls"
 
-RUN apt-get update && apt-get install -y \
-pulseaudio \
-pulseaudio-utils \
-ffmpeg \
-&& rm -rf /var/lib/apt/lists/*
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pulseaudio pulseaudio-utils ffmpeg libpulse0 libssl3 \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 ENV PYTHONPATH=/app
@@ -21,4 +23,15 @@ COPY database ./database
 COPY musiql ./musiql
 COPY musiql_api ./musiql_api
 COPY internal_tools ./internal_tools
+COPY --from=librespot /usr/local/cargo/bin/librespot /usr/local/bin/librespot
+
+RUN chmod +x ./internal_tools/start_padaemon.sh
+
+RUN useradd -m appuser \
+ && mkdir -p /app/musiql_dump \
+ && chown -R appuser:appuser /app/musiql_dump
+
+USER appuser
+
+ENTRYPOINT ["./internal_tools/start_padaemon.sh"]
 CMD ["python", "-c", "from internal_tools.scrape import main; main()"]
