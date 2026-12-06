@@ -4,6 +4,7 @@ from enum import Enum
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse
+from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy import Select, delete, or_, update
 from sqlalchemy.future import select
@@ -23,6 +24,7 @@ from database.models import (
     UserLirbary,
     Users,
 )
+from nl_search.routing import looks_like_nl
 from settings import Settings, get_settings
 from utility import timer_log
 
@@ -56,6 +58,31 @@ async def track_history(uri: str, user_id: str, session):
     return new_record.id
 
 
+PRESIGN_EXPIRES = 3600
+
+
+async def presign_record(
+    uri: str, session, s3_service: S3, user_id: str
+) -> tuple[str, str]:
+    stmt = select(MusiqlRepository).where(MusiqlRepository.uri == uri)
+    async with timer_log(label="serve song", extra={"user_id": user_id}):
+        result = await session.execute(stmt)
+
+    record = result.scalars().first()
+
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="record not found"
+        )
+
+    s3_key = f"musiql_dump/{record.uri}.wav"
+
+    async with timer_log(label="get presigned url", extra={"user_id": user_id}):
+        url = s3_service.get_presigned_url(s3_key, expires=PRESIGN_EXPIRES)
+
+    return record.uri, url
+
+
 @musiql_api_router.get("/serve/{uri}")
 async def serve_record(
     uri: str,
@@ -63,28 +90,66 @@ async def serve_record(
     s3_service: S3 = Depends(get_S3),
     user_id: str = Depends(get_current_user),
 ):
-    stmt = select(MusiqlRepository).where(MusiqlRepository.uri == uri)
     async with session_maker() as session:
-        async with timer_log(label="serve song", extra={"user_id": user_id}):
-            result = await session.execute(stmt)
+        record_uri, url = await presign_record(uri, session, s3_service, user_id)
+        history_id = await track_history(record_uri, user_id, session)
 
-        record = result.scalars().first()
+    body = {"url": url}
+    headers = {"Content-Type": "application/json", "X-history-id": str(history_id)}
+    return JSONResponse(content=body, headers=headers)
 
-        if record is None:
+
+@musiql_api_router.get("/presign/{uri}")
+async def presign_track(
+    uri: str,
+    session_maker: sessionmaker = Depends(get_session),
+    s3_service: S3 = Depends(get_S3),
+    user_id: str = Depends(get_current_user),
+):
+    if not uri.startswith("record:"):
+        uri = f"record:{uri}"
+    async with session_maker() as session:
+        _, url = await presign_record(uri, session, s3_service, user_id)
+
+    return {"url": url, "expires_in": PRESIGN_EXPIRES}
+
+
+@musiql_api_router.get("/track/{uri}")
+async def get_track(
+    uri: str,
+    session_maker: sessionmaker = Depends(get_session),
+    user_id: str = Depends(get_current_user),
+):
+    if not uri.startswith("record:"):
+        uri = f"record:{uri}"
+    stmt = (
+        select(MusiqlRepository, Albums.album_name)
+        .outerjoin(Albums, Albums.uri == MusiqlRepository.album_uri)
+        .where(MusiqlRepository.uri == uri)
+    )
+    artists_stmt = (
+        select(Artists.artist_name)
+        .join(
+            RecordArtistAssociation, RecordArtistAssociation.artist_uri == Artists.uri
+        )
+        .where(RecordArtistAssociation.record_uri == uri)
+    )
+    async with session_maker() as session:
+        row = (await session.execute(stmt)).first()
+        if row is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="record not found"
             )
+        artists = (await session.execute(artists_stmt)).scalars().all()
 
-        history_id = await track_history(record.uri, user_id, session)
-        filename = f"{record.uri}.wav"
-        s3_key = f"musiql_dump/{filename}"
-
-        async with timer_log(label="get presigned url", extra={"user_id": user_id}):
-            url = s3_service.get_presigned_url(s3_key)
-
-        body = {"url": url}
-        headers = {"Content-Type": "application/json", "X-history-id": str(history_id)}
-        return JSONResponse(content=body, headers=headers)
+    record, album_name = row
+    return {
+        "uri": record.uri,
+        "title": record.title,
+        "artists": artists,
+        "album": album_name,
+        "duration_ms": record.duration_ms,
+    }
 
 
 async def select_song(search_term, session_maker: sessionmaker = Depends(get_session)):
@@ -110,7 +175,7 @@ class QueryLang(str, Enum):
 
 def parse_search_query(search_term: str, user_id) -> Select | None:
     words = search_term.split(" ")
-    if words[0][0] == "/":
+    if words[0].startswith("/"):
         command = words[0][1:]
     else:
         command = None
@@ -162,15 +227,57 @@ def parse_search_query(search_term: str, user_id) -> Select | None:
     return stmt, command
 
 
+def _log_routing(
+    query: str, user_id: str, route: str, nl_reason: str | None, num_results: int
+) -> None:
+    # kwargs both format the message and land in record["extra"] for tuning
+    logger.info(
+        "search routing: route={route} nl_reason={nl_reason} "
+        "num_results={num_results} query={query!r}",
+        query=query,
+        route=route,
+        nl_reason=nl_reason,
+        num_results=num_results,
+        user_id=user_id,
+    )
+
+
+def _nl_fallback_response(query: str, user_id: str, nl_reason: str) -> dict:
+    _log_routing(query, user_id, "nl", nl_reason, 0)
+    return {
+        "results": [],
+        "num_results": 0,
+        "nl_fallback": True,
+        "nl_reason": nl_reason,
+    }
+
+
 @musiql_api_router.post("/search/advanced", response_model=None)
 async def advanced_search_songs(
     payload: AdvancedSearchPayload = None,
     session_maker: sessionmaker = Depends(get_session),
     user_id: str = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
 ):
-    stmt, command = parse_search_query(payload.search_term, user_id)
+    query = payload.search_term
+    is_command = query.startswith("/")
+    route = "command" if is_command else "exact"
+
+    if (
+        not is_command
+        and settings.nl_search_enabled
+        and looks_like_nl(
+            query, settings.nl_route_min_words, settings.nl_route_prefixes
+        )
+    ):
+        return _nl_fallback_response(query, user_id, "query_shape")
+
+    stmt, command = parse_search_query(query, user_id)
     if stmt is None:
         raise ValueError("search query parser failed to generate a statement")
+
+    if not is_command:
+        stmt = stmt.limit(settings.exact_search_limit)
 
     async with session_maker() as session:
         async with timer_log(label="search musiql", extra={"user_id": user_id}):
@@ -182,6 +289,9 @@ async def advanced_search_songs(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="no records found"
             )
+
+        if not records and not is_command and settings.nl_search_enabled:
+            return _nl_fallback_response(query, user_id, "no_match")
 
         if command != QueryLang.library:
             identity_stmt = (
@@ -254,7 +364,8 @@ async def advanced_search_songs(
     }
 
     response["num_results"] = len(response["results"])
-    print(len(records))
+    response["nl_fallback"] = False
+    _log_routing(query, user_id, route, None, response["num_results"])
     if len(records) == 1:
         if payload.history_id > 0:
             await update_duration(
