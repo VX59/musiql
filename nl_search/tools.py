@@ -52,7 +52,9 @@ NO_TRACKS = "no tracks found"
 # --------------------------------------------------------------------------- #
 
 Title = Annotated[str | None, "Part of the track title"]
-Artist = Annotated[str | None, "Part of an artist name"]
+Artist = Annotated[
+    str | None, "Part of an artist or band name (any credited artist, incl. features)"
+]
 Album = Annotated[str | None, "Part of the album name"]
 ReleasedAfter = Annotated[int | None, "Earliest release year, inclusive"]
 ReleasedBefore = Annotated[int | None, "Latest release year, inclusive"]
@@ -60,7 +62,6 @@ MinDuration = Annotated[int | None, "Minimum length in seconds"]
 MaxDuration = Annotated[int | None, "Maximum length in seconds"]
 AddedBy = Annotated[str | None, "Name of the uploader"]
 Limit = Annotated[int | None, "Maximum number of results"]
-TimeArg = Annotated[str | None, "ISO date or relative like 7d or 24h"]
 
 
 # --------------------------------------------------------------------------- #
@@ -550,8 +551,13 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
 
     @tool
     async def get_my_history(
-        since: TimeArg = None,
-        until: TimeArg = None,
+        since: Annotated[
+            str | None, "Start of the window, e.g. 7d for the last week"
+        ] = None,
+        until: Annotated[
+            str | None,
+            "Optional end of the window. Leave empty to mean up to now",
+        ] = None,
         min_plays: Annotated[int | None, "Minimum plays in the window"] = None,
         skipped: Annotated[
             bool | None, "true = only plays I skipped, false = only plays I let run"
@@ -575,12 +581,19 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             .where(MusiqlHistory.user_id == user_id)
             .group_by(MusiqlHistory.uri)
         )
-        if since:
-            stmt = stmt.where(MusiqlHistory.listened_at >= parse_time(since))
+        start = parse_time(since) if since else None
+        end = None
         if until:
             end = parse_time(until)
             if len(until.strip()) == 10:  # bare date: include that whole day
                 end += timedelta(days=1)
+        if start is not None and end is not None and end <= start:
+            raise ValueError(
+                "until must be later than since; leave until empty for up to now"
+            )
+        if start is not None:
+            stmt = stmt.where(MusiqlHistory.listened_at >= start)
+        if end is not None:
             stmt = stmt.where(MusiqlHistory.listened_at < end)
         if skipped is True:
             stmt = stmt.where(MusiqlHistory.duration_played < threshold)

@@ -271,8 +271,8 @@ Everything sent through `multiprocessing` must be picklable. Messages are plain 
 | Setting | Default | Notes |
 |---|---|---|
 | `NL_SEARCH_CONCURRENCY` | `1` | Jobs running at once in a worker. Match it to llama.cpp `--parallel` slots. Extra jobs wait in FIFO order. |
-| `NL_SEARCH_MAX_STEPS` | `5` | Agent tool-calling iterations (passed as `recursion_limit`). |
-| `NL_SEARCH_TIMEOUT_S` | `90` | Time limit for the whole job. Exceeding it returns `error{code:"timeout"}`. |
+| `NL_SEARCH_MAX_STEPS` | `10` | Agent tool-calling iterations (passed as `recursion_limit`). |
+| `NL_SEARCH_TIMEOUT_S` | `150` | Time limit for the whole job. Exceeding it returns `error{code:"timeout"}`. |
 | `NL_SEARCH_MAX_SONGS` | `10` | Hard cap on returned songs. Enforced by the validator, not by trusting the prompt. |
 | `NL_SEARCH_TOOL_ROW_LIMIT` | `15` | Maximum rows any tool returns. Sized for the 8k context ([LLM client](#llm-client)). |
 | `NL_SEARCH_QUEUE_MAX` | `20` | `maxsize` of `request_q`. When it's full, `put_nowait` raises `queue.Full` and the API returns `503` immediately. |
