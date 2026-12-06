@@ -23,6 +23,35 @@ class Settings(BaseSettings):
     spotify_client_secret: str
 
     llm_api_url: str
+    llm_model: str = "qwen3-4b"
+
+    nl_search_enabled: bool = True
+    nl_route_min_words: int = 5
+    nl_route_prefixes: list[str] = [
+        "play",
+        "queue",
+        "put on",
+        "something",
+        "songs",
+        "music",
+        "stuff",
+        "what",
+        "which",
+        "find me",
+        "give me",
+        "i want",
+        "i'm in the mood",
+        "more like",
+        "like",
+        "anything",
+    ]
+    exact_search_limit: int = 100
+    nl_search_concurrency: int = 1
+    nl_search_max_steps: int = 5
+    nl_search_timeout_s: float = 90
+    nl_search_max_songs: int = 10
+    nl_search_tool_row_limit: int = 15
+    nl_search_queue_max: int = 20
 
     env: str
 
