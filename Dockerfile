@@ -15,9 +15,10 @@ COPY boto3_tools.py utility.py settings.py authtoken_api.py ./
 COPY database ./database
 COPY musiql ./musiql
 COPY musiql_api ./musiql_api
+COPY nl_search ./nl_search
 
 RUN adduser -D appuser
 USER appuser
 
 EXPOSE 8000
-CMD ["uvicorn", "musiql.server:main", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "musiql.server:app", "--host", "0.0.0.0", "--port", "8000"]
