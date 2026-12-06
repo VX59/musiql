@@ -89,6 +89,11 @@ async def nl_search(
     job_id = make_uri()
     request_q = nl.request_q
     worker_proc = nl.worker_proc
+    # Jobs waiting ahead of this one (read before our put, so it excludes us).
+    try:
+        position = request_q.qsize()
+    except NotImplementedError:  # not available on macOS
+        position = 0
     try:
         request_q.put_nowait(
             {
@@ -109,10 +114,6 @@ async def nl_search(
     with nl.lock:
         nl.active_jobs[user_id] = cancel_ev
 
-    try:
-        position = request_q.qsize()
-    except NotImplementedError:
-        position = 0
 
     logger.info(
         "nl-search job submitted",
