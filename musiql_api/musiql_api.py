@@ -106,7 +106,8 @@ async def presign_track(
     s3_service: S3 = Depends(get_S3),
     user_id: str = Depends(get_current_user),
 ):
-    uri = uri.removeprefix("record:")
+    if not uri.startswith("record:"):
+        uri = f"record:{uri}"
     async with session_maker() as session:
         _, url = await presign_record(uri, session, s3_service, user_id)
 
