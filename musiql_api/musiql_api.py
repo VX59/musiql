@@ -4,6 +4,7 @@ from enum import Enum
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse
+from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy import Select, delete, or_, update
 from sqlalchemy.future import select
@@ -23,6 +24,7 @@ from database.models import (
     UserLirbary,
     Users,
 )
+from nl_search.routing import looks_like_nl
 from settings import Settings, get_settings
 from utility import timer_log
 
@@ -110,7 +112,7 @@ class QueryLang(str, Enum):
 
 def parse_search_query(search_term: str, user_id) -> Select | None:
     words = search_term.split(" ")
-    if words[0][0] == "/":
+    if words[0].startswith("/"):
         command = words[0][1:]
     else:
         command = None
@@ -162,15 +164,57 @@ def parse_search_query(search_term: str, user_id) -> Select | None:
     return stmt, command
 
 
+def _log_routing(
+    query: str, user_id: str, route: str, nl_reason: str | None, num_results: int
+) -> None:
+    # kwargs both format the message and land in record["extra"] for tuning
+    logger.info(
+        "search routing: route={route} nl_reason={nl_reason} "
+        "num_results={num_results} query={query!r}",
+        query=query,
+        route=route,
+        nl_reason=nl_reason,
+        num_results=num_results,
+        user_id=user_id,
+    )
+
+
+def _nl_fallback_response(query: str, user_id: str, nl_reason: str) -> dict:
+    _log_routing(query, user_id, "nl", nl_reason, 0)
+    return {
+        "results": [],
+        "num_results": 0,
+        "nl_fallback": True,
+        "nl_reason": nl_reason,
+    }
+
+
 @musiql_api_router.post("/search/advanced", response_model=None)
 async def advanced_search_songs(
     payload: AdvancedSearchPayload = None,
     session_maker: sessionmaker = Depends(get_session),
     user_id: str = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
 ):
-    stmt, command = parse_search_query(payload.search_term, user_id)
+    query = payload.search_term
+    is_command = query.startswith("/")
+    route = "command" if is_command else "exact"
+
+    if (
+        not is_command
+        and settings.nl_search_enabled
+        and looks_like_nl(
+            query, settings.nl_route_min_words, settings.nl_route_prefixes
+        )
+    ):
+        return _nl_fallback_response(query, user_id, "query_shape")
+
+    stmt, command = parse_search_query(query, user_id)
     if stmt is None:
         raise ValueError("search query parser failed to generate a statement")
+
+    if not is_command:
+        stmt = stmt.limit(settings.exact_search_limit)
 
     async with session_maker() as session:
         async with timer_log(label="search musiql", extra={"user_id": user_id}):
@@ -182,6 +226,9 @@ async def advanced_search_songs(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="no records found"
             )
+
+        if not records and not is_command and settings.nl_search_enabled:
+            return _nl_fallback_response(query, user_id, "no_match")
 
         if command != QueryLang.library:
             identity_stmt = (
@@ -254,7 +301,8 @@ async def advanced_search_songs(
     }
 
     response["num_results"] = len(response["results"])
-    print(len(records))
+    response["nl_fallback"] = False
+    _log_routing(query, user_id, route, None, response["num_results"])
     if len(records) == 1:
         if payload.history_id > 0:
             await update_duration(
