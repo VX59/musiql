@@ -114,7 +114,6 @@ async def nl_search(
     with nl.lock:
         nl.active_jobs[user_id] = cancel_ev
 
-
     logger.info(
         "nl-search job submitted",
         extra={"job_id": job_id, "user_id": user_id, "trigger": payload.trigger},
