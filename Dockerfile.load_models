@@ -1,0 +1,20 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip \
+ && pip install --no-cache-dir -r requirements.txt
+
+RUN useradd -m appuser
+COPY --chown=appuser:appuser boto3_tools.py utility.py settings.py authtoken_api.py ./
+COPY --chown=appuser:appuser database ./database
+COPY --chown=appuser:appuser musiql ./musiql
+COPY --chown=appuser:appuser musiql_api ./musiql_api
+COPY --chown=appuser:appuser recommendation-models ./recommendation_models
+USER appuser
+
+CMD ["python", "-c", "from recommendation_models.GraphAMP.run import main; main()"]

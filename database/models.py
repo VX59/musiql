@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy import DateTime, ForeignKey, Index, String, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -45,6 +46,7 @@ class MusiqlRepository(Base):
         nullable=False,
     )
     external_uri: Mapped[str] = mapped_column(nullable=True)
+    tags: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
 
 
 class RecordArtistAssociation(Base):
