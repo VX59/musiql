@@ -114,6 +114,44 @@ async def presign_track(
     return {"url": url, "expires_in": PRESIGN_EXPIRES}
 
 
+@musiql_api_router.get("/track/{uri}")
+async def get_track(
+    uri: str,
+    session_maker: sessionmaker = Depends(get_session),
+    user_id: str = Depends(get_current_user),
+):
+    if not uri.startswith("record:"):
+        uri = f"record:{uri}"
+    stmt = (
+        select(MusiqlRepository, Albums.album_name)
+        .outerjoin(Albums, Albums.uri == MusiqlRepository.album_uri)
+        .where(MusiqlRepository.uri == uri)
+    )
+    artists_stmt = (
+        select(Artists.artist_name)
+        .join(
+            RecordArtistAssociation, RecordArtistAssociation.artist_uri == Artists.uri
+        )
+        .where(RecordArtistAssociation.record_uri == uri)
+    )
+    async with session_maker() as session:
+        row = (await session.execute(stmt)).first()
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="record not found"
+            )
+        artists = (await session.execute(artists_stmt)).scalars().all()
+
+    record, album_name = row
+    return {
+        "uri": record.uri,
+        "title": record.title,
+        "artists": artists,
+        "album": album_name,
+        "duration_ms": record.duration_ms,
+    }
+
+
 async def select_song(search_term, session_maker: sessionmaker = Depends(get_session)):
     stmt = select(MusiqlRepository).where(
         MusiqlRepository.title.ilike(f"%{search_term}%")
