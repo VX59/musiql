@@ -1,0 +1,56 @@
+"""Tag argument types for the nl-search tools, generated from `tagging/labels.py`.
+
+Each tag category becomes one tool argument typed as `list[Literal[...]] | None`, so the
+JSON schema the LLM sees is an enum array and llama.cpp's grammar keeps the model from
+sending a label that doesn't exist. When `tagging/labels.py` changes, these follow.
+
+Labels within a category are OR'd; different categories are AND'd (see the tools).
+`tagging.labels` is plain Python, so importing this module pulls in no torch.
+"""
+
+from typing import Annotated, Literal
+
+from tagging.labels import (
+    LYRIC_LABELS,
+    SOUND_LABELS,
+    parse_lyric_labels,
+    parse_sound_labels,
+)
+
+# {category: [label, ...]} in labels.py order.
+SOUND_CATEGORIES: dict[str, list[str]] = {
+    name: labels for name, _, labels in parse_sound_labels(SOUND_LABELS)
+}
+LYRIC_CATEGORIES: dict[str, list[str]] = {
+    name: labels for name, _, labels in parse_lyric_labels(LYRIC_LABELS)
+}
+
+# Every category, sound first, in a fixed order.
+ALL_CATEGORIES: list[str] = [*SOUND_CATEGORIES, *LYRIC_CATEGORIES]
+
+_ALTERNATIVES = "; any of them may match"
+
+
+def _arg(labels: list[str], desc: str):
+    """`Annotated[list[Literal[*labels]] | None, desc]`; the string is what the LLM sees."""
+    return Annotated[list[Literal[tuple(labels)]] | None, desc + _ALTERNATIVES]
+
+
+# Sound tags (CLAP).
+Style = _arg(SOUND_CATEGORIES["style"], "Genres or styles the track sounds like")
+Era = _arg(
+    SOUND_CATEGORIES["era"],
+    "Decade the track SOUNDS like, not its release date "
+    "(use released_after/released_before for that)",
+)
+Vocals = _arg(SOUND_CATEGORIES["vocals"], "Vocal styles (excludes instrumentals)")
+Mood = _arg(SOUND_CATEGORIES["mood"], "Moods")
+Energy = _arg(SOUND_CATEGORIES["energy"], "Energy levels")
+Instruments = _arg(SOUND_CATEGORIES["instruments"], "Instruments that stand out")
+Drums = _arg(SOUND_CATEGORIES["drums"], "Drum and beat styles")
+Production = _arg(SOUND_CATEGORIES["production"], "Production styles")
+
+# Lyric tags (LLM over the lyrics); only tracks with lyrics can match.
+Themes = _arg(LYRIC_CATEGORIES["themes"], "What the lyrics are about")
+Sentiment = _arg(LYRIC_CATEGORIES["sentiment"], "Overall sentiment of the lyrics")
+LyricStyle = _arg(LYRIC_CATEGORIES["lyric_style"], "How the lyrics are written")
