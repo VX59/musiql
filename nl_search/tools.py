@@ -40,6 +40,7 @@ from .formatting import (
     format_tracks,
     is_truncated,
     parse_time,
+    with_kind,
 )
 
 PREVIEW_CHARS = 500
@@ -419,6 +420,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         get the rest of the album after that track."""
         if not album_uri and not after_track_uri:
             raise ValueError("give album_uri or after_track_uri")
+        album_uri = with_kind(album_uri, "album")
+        after_track_uri = with_kind(after_track_uri, "record")
         async with ctx.session_maker() as session:
             after = None
             if after_track_uri:
@@ -439,7 +442,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 is_track = (
                     await session.execute(
                         select(MusiqlRepository.uri).where(
-                            MusiqlRepository.uri == album_uri
+                            MusiqlRepository.uri
+                            == "record:" + album_uri.split(":", 1)[-1]
                         )
                     )
                 ).scalar_one_or_none()
@@ -481,6 +485,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         artist_uri: Annotated[str, "Artist uri from search_artists"],
     ) -> str:
         """List the tracks by one artist."""
+        artist_uri = with_kind(artist_uri, "artist")
         async with ctx.session_maker() as session:
             artist = (
                 await session.execute(select(Artists).where(Artists.uri == artist_uri))
@@ -654,6 +659,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
     ) -> str:
         """Get tracks my listening habits suggest after a seed track. Use for
         'more like this' requests."""
+        seed_uri = with_kind(seed_uri, "record")
         n = _cap(n, min(MAX_SAMPLE, row_limit), default=MAX_SAMPLE)
         async with ctx.session_maker() as session:
             model_uri = (

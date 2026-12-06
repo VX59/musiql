@@ -1,6 +1,5 @@
 """Structured output model, URI validation (doc section 7.2), and track hydration."""
 
-import re
 from collections.abc import Iterable
 
 from loguru import logger
@@ -17,7 +16,7 @@ from database.models import (
     UserLirbary,
 )
 from nl_search.context import JobContext
-from nl_search.formatting import TRACK_URI_RE
+from nl_search.formatting import TRACK_URI_RE, with_kind
 from settings import get_settings
 
 # Only tracks can be queued.
@@ -39,16 +38,9 @@ def is_valid_uri(uri) -> bool:
     return isinstance(uri, str) and URI_PATTERN.fullmatch(uri) is not None
 
 
-_BARE_ID = re.compile(r"^[A-Za-z0-9_-]{22}$")
-
-
 def canonical_uri(uri):
     """Small models often drop the "record:" prefix; restore it before checking."""
-    if isinstance(uri, str):
-        uri = uri.strip()
-        if _BARE_ID.fullmatch(uri):
-            return f"record:{uri}"
-    return uri
+    return with_kind(uri, "record")
 
 
 def apply_static_rules(

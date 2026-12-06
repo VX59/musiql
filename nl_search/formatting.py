@@ -8,6 +8,17 @@ from datetime import datetime, timedelta, timezone
 _ID = r"[A-Za-z0-9_-]{22}"
 URI_RE = re.compile(rf"^(?:record|album|artist):{_ID}$")
 TRACK_URI_RE = re.compile(rf"^record:{_ID}$")
+_BARE_ID_RE = re.compile(rf"^{_ID}$")
+
+
+def with_kind(uri, kind: str):
+    """Restore a dropped "<kind>:" prefix (small models often strip it)."""
+    if isinstance(uri, str):
+        uri = uri.strip()
+        if _BARE_ID_RE.fullmatch(uri):
+            return f"{kind}:{uri}"
+    return uri
+
 
 TRACK_HEADER = ["uri", "title", "artists", "album", "year", "duration_s"]
 
