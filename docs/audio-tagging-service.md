@@ -19,8 +19,8 @@ Background on how we got here, including the models that were tried and rejected
 - "More like this": given a track, a backend function returns the tracks that sound closest to it, for the search agent to use ([§10](#10-nearest-neighbour-search-similar_tracks)).
 
 **Non-goals (for now)**
-- **nl-search integration.** The `search_by_tags` tool, its prompt update and the tag index come in a separate PR.
-- Text-to-sound search ("eerie bells over hard drums"). It needs the CLAP text encoder inside the API, so it comes with the nl-search PR. The track-to-track backend function is in scope ([§10](#10-nearest-neighbour-search-similar_tracks)); the agent tool that calls it is in the nl-search PR.
+- **nl-search integration.** The `search_by_tags` and `search_similar` tools, the prompt update and the tag index come in a separate PR: [nl-search-tags.md](nl-search-tags.md).
+- Text-to-sound search ("eerie bells over hard drums", a `search_by_sound` tool). It needs the CLAP text encoder inside the nl-search worker, so it is deferred beyond the nl-search PR ([nl-search-tags.md §8](nl-search-tags.md#8-later)). The track-to-track backend function is in scope ([§10](#10-nearest-neighbour-search-similar_tracks)); the agent tool that calls it is in the nl-search PR.
 - A synchronous HTTP tagging API. Nothing needs tags back within a request.
 - Retagging when a model improves. That is a deliberate, manual backfill ([§7](#7-changing-labels-without-reprocessing-audio)).
 
@@ -267,7 +267,7 @@ LIMIT :limit;
 
 It returns only `(uri, distance)` pairs. The tool layer adds titles, artists and albums with the existing `_hydrate()` in `nl_search/tools.py`, the same way the other search tools do.
 
-**The tool (nl-search PR):** a `search_similar` tool in `nl_search/tools.py`. The agent first resolves "Tek It by Cafuné" to a URI with the existing track search, then calls `search_similar(uri, limit)`. It can combine the result with tag filters, e.g. "like Tek It but upbeat" means nearest neighbours filtered on `energy`. If the track isn't tagged yet, the tool says so instead of returning nothing.
+**The tool (nl-search PR, [nl-search-tags.md §5](nl-search-tags.md#5-search_similar)):** a `search_similar` tool in `nl_search/tools.py`. The agent first resolves "Tek It by Cafuné" to a URI with the existing track search, then calls `search_similar(seed_uris=[uri])`. It takes up to five seeds and searches from their average embedding, so `similar_tracks()` grows a multi-seed signature there. It can combine the result with tag filters, e.g. "like Tek It but upbeat" means nearest neighbours filtered on `energy`. If the track isn't tagged yet, the tool says so instead of returning nothing.
 
 **Notes:**
 - **Cosine distance** (`<=>`): 0 means identical direction, 1 unrelated, 2 opposite. Treat it as a ranking, not a fixed similarity threshold.
@@ -285,7 +285,7 @@ It returns only `(uri, distance)` pairs. The tool layer adds titles, artists and
 5. `database/similarity.py:similar_tracks()` ([§10](#10-nearest-neighbour-search-similar_tracks)). It can merge before the backfill finishes; untagged tracks just return no neighbours.
 6. Backfill: start the worker and let it work through the 897 untagged tracks, oldest first (about 75 min). The scraper can be stopped or running; anything it records meanwhile queues behind the backlog.
 
-**Separate PR:** the nl-search integration. That covers the GIN index on `tags -> 'labels'`, a `search_by_tags` tool, a `search_similar` tool wrapping `similar_tracks()`, and updating the system prompt, which currently says the data has no mood, genre or lyrics information. It also adds text-to-sound search (a `search_by_sound` tool): the CLAP text encoder embeds the query, and the same `<=>` query as [§10](#10-nearest-neighbour-search-similar_tracks) ranks tracks against it.
+**Separate PR:** the nl-search integration, designed in [nl-search-tags.md](nl-search-tags.md). That covers the GIN index on `tags -> 'labels'`, a `search_by_tags` tool, a multi-seed `search_similar` tool wrapping `similar_tracks()`, and updating the system prompt, which currently says the data has no mood, genre or lyrics information. Text-to-sound search (a `search_by_sound` tool, CLAP text encoder plus the same `<=>` query as [§10](#10-nearest-neighbour-search-similar_tracks)) is deferred ([nl-search-tags.md §8](nl-search-tags.md#8-later)).
 
 ---
 
