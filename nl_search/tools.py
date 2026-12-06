@@ -16,7 +16,18 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, tool
 from loguru import logger
-from sqlalchemy import Select, extract, func, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Float,
+    Select,
+    cast,
+    extract,
+    func,
+    literal_column,
+    or_,
+    tuple_,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.future import select
 
 from database.models import (
@@ -30,6 +41,7 @@ from database.models import (
     RecordArtistAssociation,
     UserLirbary,
 )
+from database.similarity import embedded_uris, similar_tracks
 from settings import get_settings
 
 from .context import JobContext
@@ -41,6 +53,21 @@ from .formatting import (
     is_truncated,
     parse_time,
     with_kind,
+)
+from .tag_args import (
+    ALL_CATEGORIES,
+    SOUND_CATEGORIES,
+    Drums,
+    Energy,
+    Era,
+    Instruments,
+    LyricStyle,
+    Mood,
+    Production,
+    Sentiment,
+    Style,
+    Themes,
+    Vocals,
 )
 
 PREVIEW_CHARS = 500
@@ -63,6 +90,11 @@ MinDuration = Annotated[int | None, "Minimum length in seconds"]
 MaxDuration = Annotated[int | None, "Maximum length in seconds"]
 AddedBy = Annotated[str | None, "Name of the uploader"]
 Limit = Annotated[int | None, "Maximum number of results"]
+InMyLibrary = Annotated[
+    bool | None,
+    "true = only tracks in my library, false = only tracks not in it",
+]
+MAX_SEEDS = 5
 
 
 # --------------------------------------------------------------------------- #
@@ -147,6 +179,82 @@ def _apply_track_filters(stmt: Select, f: dict) -> Select:
     if f.get("max_duration_s") is not None:
         stmt = stmt.where(MusiqlRepository.duration_ms <= f["max_duration_s"] * 1000)
     return _year_filters(stmt, f.get("released_after"), f.get("released_before"))
+
+
+def _tag_labels():
+    """`tags -> 'labels'`, spelled with the operator so it matches the GIN index
+    expression; `MusiqlRepository.tags["labels"]` renders as the PG14 subscript
+    `tags['labels']`, which the planner does not treat as the same expression.
+    The key is a literal, not a bind parameter, so generic plans match too."""
+    return MusiqlRepository.tags.op("->", return_type=JSONB)(literal_column("'labels'"))
+
+
+def _tag_conditions(filters: dict) -> list[ColumnElement]:
+    """WHERE conditions for tag filters: tagged rows only, labels OR'd within a
+    category and AND'd across categories. JSONB containment on `tags -> 'labels'`
+    so the GIN index on that expression can serve it."""
+    labels = _tag_labels()
+    conditions = [MusiqlRepository.tags["status"].astext == "done"]
+    for category in ALL_CATEGORIES:
+        wanted = filters.get(category)
+        if wanted:
+            conditions.append(
+                or_(*(labels.contains({category: [label]}) for label in wanted))
+            )
+    return conditions
+
+
+def _tag_rank(filters: dict):
+    """Sum over requested sound categories of the best stored score among the
+    requested labels; None when no sound category was requested."""
+    terms = []
+    for category in SOUND_CATEGORIES:
+        for_cat = [
+            cast(
+                MusiqlRepository.tags[("sound", "scores", category, label)].astext,
+                Float,
+            )
+            for label in filters.get(category) or []
+        ]
+        if for_cat:
+            terms.append(func.coalesce(func.greatest(*for_cat), 0))
+    return sum(terms[1:], terms[0]) if terms else None
+
+
+def _library_condition(user_id: str, in_my_library: bool | None):
+    if in_my_library is True:
+        return _in_library(user_id)
+    if in_my_library is False:
+        return ~_in_library(user_id)
+    return None
+
+
+async def _matched_tags(session, uris: list[str], filters: dict) -> dict[str, str]:
+    """Map uri -> 'mood: dark; energy: high energy' for the requested labels each
+    track carries (tags is deferred, so the JSON path is selected explicitly)."""
+    if not uris:
+        return {}
+    rows = (
+        await session.execute(
+            select(MusiqlRepository.uri, _tag_labels()).where(
+                MusiqlRepository.uri.in_(uris)
+            )
+        )
+    ).all()
+    out = {}
+    for uri, labels in rows:
+        labels = labels or {}
+        parts = []
+        for category in ALL_CATEGORIES:
+            wanted = filters.get(category)
+            if not wanted:
+                continue
+            have = set(labels.get(category) or [])
+            matched = [label for label in wanted if label in have]
+            if matched:
+                parts.append(f"{category}: {', '.join(matched)}")
+        out[uri] = "; ".join(parts)
+    return out
 
 
 async def _fetch_limited(session, stmt: Select, limit: int) -> tuple[list, int]:
@@ -331,23 +439,130 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         min_duration_s: MinDuration = None,
         max_duration_s: MaxDuration = None,
         added_by: AddedBy = None,
-        in_my_library: Annotated[
-            bool | None,
-            "true = only tracks in my library, false = only tracks not in it",
-        ] = None,
+        in_my_library: InMyLibrary = None,
         limit: Limit = None,
     ) -> str:
         """Search all tracks by title, artist, album, release year, length or
         uploader. With no filters it returns the newest tracks."""
         filters = locals()
         stmt = _apply_track_filters(_track_uri_stmt(), filters)
-        if in_my_library is True:
-            stmt = stmt.where(_in_library(user_id))
-        elif in_my_library is False:
-            stmt = stmt.where(~_in_library(user_id))
+        library = _library_condition(user_id, in_my_library)
+        if library is not None:
+            stmt = stmt.where(library)
         stmt = stmt.order_by(MusiqlRepository.created.desc(), MusiqlRepository.uri)
         async with ctx.session_maker() as session:
             return await _track_list(session, stmt, _cap(limit, row_limit))
+
+    @tool
+    async def search_by_tags(
+        style: Style = None,
+        era: Era = None,
+        vocals: Vocals = None,
+        mood: Mood = None,
+        energy: Energy = None,
+        instruments: Instruments = None,
+        drums: Drums = None,
+        production: Production = None,
+        themes: Themes = None,
+        sentiment: Sentiment = None,
+        lyric_style: LyricStyle = None,
+        artist: Artist = None,
+        released_after: ReleasedAfter = None,
+        released_before: ReleasedBefore = None,
+        in_my_library: InMyLibrary = None,
+        limit: Limit = None,
+    ) -> str:
+        """Find tracks by how they sound (style, mood, energy, instruments, …) or
+        what their lyrics are about (themes, sentiment, lyric_style). Labels in one
+        category are alternatives; different categories must all match. Most
+        strongly matching first. Can be narrowed by artist, release year or my
+        library."""
+        filters = locals()
+        if not any(filters.get(c) for c in ALL_CATEGORIES):
+            raise ValueError(
+                "give at least one tag; use search_tracks for other filters"
+            )
+        stmt = _apply_track_filters(_track_uri_stmt(), filters).where(
+            *_tag_conditions(filters)
+        )
+        library = _library_condition(user_id, in_my_library)
+        if library is not None:
+            stmt = stmt.where(library)
+        rank = _tag_rank(filters)
+        if rank is not None:
+            stmt = stmt.order_by(rank.desc(), MusiqlRepository.uri)
+        else:
+            stmt = stmt.order_by(MusiqlRepository.created.desc(), MusiqlRepository.uri)
+        async with ctx.session_maker() as session:
+            rows, more = await _fetch_limited(session, stmt, _cap(limit, row_limit))
+            if not rows:
+                return NO_TRACKS
+            uris = [r[0] for r in rows]
+            hydrated = await _hydrate(session, uris)
+            matched = await _matched_tags(session, uris, filters)
+        uris = [u for u in uris if u in hydrated]
+        return format_tracks(
+            [hydrated[u] for u in uris],
+            extra_columns=["tags"],
+            extras=[[matched.get(u, "")] for u in uris],
+            more=more,
+        )
+
+    @tool
+    async def search_similar(
+        seed_uris: Annotated[
+            list[str], "1 to 5 track uris from earlier results to start from"
+        ],
+        style: Style = None,
+        era: Era = None,
+        vocals: Vocals = None,
+        mood: Mood = None,
+        energy: Energy = None,
+        released_after: ReleasedAfter = None,
+        released_before: ReleasedBefore = None,
+        in_my_library: InMyLibrary = None,
+        limit: Limit = None,
+    ) -> str:
+        """Find tracks that SOUND like the seed track(s), by audio similarity. Use
+        for "sounds like X" / "similar to X". Optional filters narrow the results
+        ("like X but more energetic"). For "what I usually play after X" use
+        sample_from_my_model instead."""
+        filters = locals()
+        seeds = list(dict.fromkeys(with_kind(u, "record") for u in seed_uris or []))
+        if not 1 <= len(seeds) <= MAX_SEEDS:
+            raise ValueError(f"give 1 to {MAX_SEEDS} seed_uris")
+        where = []
+        if any(filters.get(c) for c in ALL_CATEGORIES):
+            where += _tag_conditions(filters)
+        if released_after is not None:
+            where.append(extract("year", Albums.release_date) >= released_after)
+        if released_before is not None:
+            where.append(extract("year", Albums.release_date) <= released_before)
+        library = _library_condition(user_id, in_my_library)
+        if library is not None:
+            where.append(library)
+        async with ctx.session_maker() as session:
+            embedded = await embedded_uris(session, seeds)
+            if not embedded:
+                return "error: seed track is not tagged yet"
+            found = [u for u in seeds if u in embedded]
+            note = ""
+            if len(found) < len(seeds):
+                note = (
+                    f"note: {len(seeds) - len(found)} seed(s) not tagged yet, ignored\n"
+                )
+            rows = await similar_tracks(
+                session, found, limit=_cap(limit, row_limit), where=where
+            )
+            if not rows:
+                return note + NO_TRACKS
+            hydrated = await _hydrate(session, [u for u, _ in rows])
+        rows = [(u, d) for u, d in rows if u in hydrated]
+        return note + format_tracks(
+            [hydrated[u] for u, _ in rows],
+            extra_columns=["distance"],
+            extras=[[f"{d:.3f}"] for _, d in rows],
+        )
 
     @tool
     async def search_artists(name: Annotated[str, "Part of the artist name"]) -> str:
@@ -657,8 +872,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         seed_uri: Annotated[str, "Track uri to start from"],
         n: Annotated[int | None, "How many tracks, at most 10"] = 10,
     ) -> str:
-        """Get tracks my listening habits suggest after a seed track. Use for
-        'more like this' requests."""
+        """Get tracks I usually play after a seed track, from my listening
+        habits. For tracks that sound alike use search_similar."""
         seed_uri = with_kind(seed_uri, "record")
         n = _cap(n, min(MAX_SAMPLE, row_limit), default=MAX_SAMPLE)
         async with ctx.session_maker() as session:
@@ -744,6 +959,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
 
     return [
         search_tracks,
+        search_by_tags,
+        search_similar,
         search_artists,
         search_albums,
         get_album_tracks,
