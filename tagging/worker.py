@@ -49,13 +49,13 @@ from tagging.labels import (
     LOGIT_SCALE,
     LYRIC_LABELS,
     parse_lyric_labels,
+    round_scores,
     select_labels,
 )
 from tagging.lyrics import LLMError, LyricsResult, find_lyrics, lyric_tags
 
 TAGS_VERSION = 1
 MAX_ATTEMPTS = 3
-SCORE_DECIMALS = 4
 MAX_ERROR_CHARS = 500
 LYRIC_KEYS = [name for name, _, _ in parse_lyric_labels(LYRIC_LABELS)]
 AUDIO_EXTENSIONS = (
@@ -149,12 +149,7 @@ def download_audio(uri: str) -> bytes:
 def embed_and_score(data: bytes, label_embeddings) -> tuple[np.ndarray, dict]:
     """CPU-bound: decode audio, embed, and score against the sound labels (blocking)."""
     embedding = clap.embed_audio(clap.load_audio(data))
-    scores = clap.score(embedding, label_embeddings)
-    scores = {
-        cat: {label: round(s, SCORE_DECIMALS) for label, s in labels.items()}
-        for cat, labels in scores.items()
-    }
-    return embedding, scores
+    return embedding, round_scores(clap.score(embedding, label_embeddings))
 
 
 def lyrics_outcome(meta: TrackMeta, prev_attempts: int = 0) -> LyricsOutcome:

@@ -15,7 +15,7 @@ requests==2.34.2
 # Shared repo modules (settings, database, boto3_tools, utility) — pinned to match requirements.txt
 sqlalchemy==2.1.9
 asyncpg==0.32.0
-pgvector>=0.3,<1
+pgvector==0.5.1
 boto3==1.44.6
 pydantic==2.14.3
 pydantic-settings==2.16.3
