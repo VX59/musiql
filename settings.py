@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     llm_api_url: str
     llm_model: str = "qwen3-4b"
 
+    tagger_poll_seconds: int = 30
+
     nl_search_enabled: bool = True
     nl_route_min_words: int = 5
     nl_route_prefixes: list[str] = [
