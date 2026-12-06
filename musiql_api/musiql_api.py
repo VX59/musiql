@@ -64,23 +64,23 @@ PRESIGN_EXPIRES = 3600
 async def presign_record(
     uri: str, session, s3_service: S3, user_id: str
 ) -> tuple[str, str]:
-    stmt = select(MusiqlRepository).where(MusiqlRepository.uri == uri)
+    stmt = select(MusiqlRepository.uri).where(MusiqlRepository.uri == uri)
     async with timer_log(label="serve song", extra={"user_id": user_id}):
         result = await session.execute(stmt)
 
-    record = result.scalars().first()
+    record_uri = result.scalar_one_or_none()
 
-    if record is None:
+    if record_uri is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="record not found"
         )
 
-    s3_key = f"musiql_dump/{record.uri}.wav"
+    s3_key = f"musiql_dump/{record_uri}.wav"
 
     async with timer_log(label="get presigned url", extra={"user_id": user_id}):
         url = s3_service.get_presigned_url(s3_key, expires=PRESIGN_EXPIRES)
 
-    return record.uri, url
+    return record_uri, url
 
 
 @musiql_api_router.get("/serve/{uri}")
@@ -150,21 +150,6 @@ async def get_track(
         "album": album_name,
         "duration_ms": record.duration_ms,
     }
-
-
-async def select_song(search_term, session_maker: sessionmaker = Depends(get_session)):
-    stmt = select(MusiqlRepository).where(
-        MusiqlRepository.title.ilike(f"%{search_term}%")
-    )
-    async with session_maker() as session:
-        result = await session.execute(stmt)
-        record = result.scalars().first()
-        if record is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="record not found"
-            )
-
-    return record
 
 
 class QueryLang(str, Enum):

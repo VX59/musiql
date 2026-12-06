@@ -377,8 +377,13 @@ async def add_music(
     async with session_maker() as session:
         print(f"spotify:track:{payload.source_uri}")
         if payload.source_type == SourceTypes.track:
-            check_repository = select(MusiqlRepository).where(
-                MusiqlRepository.external_uri == f"spotify:track:{payload.source_uri}"
+            check_repository = (
+                select(MusiqlRepository.uri)
+                .where(
+                    MusiqlRepository.external_uri
+                    == f"spotify:track:{payload.source_uri}"
+                )
+                .limit(1)
             )
 
             async with timer_log(label="check repository for track"):

@@ -47,7 +47,11 @@ class MusiqlRepository(Base):
         nullable=False,
     )
     external_uri: Mapped[str] = mapped_column(nullable=True)
-    tags: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    # Deferred: ~2.5 KB TOASTed JSONB that only the tagger and tag filters read.
+    # Whole-row selects skip it; select MusiqlRepository.tags explicitly to load it.
+    tags: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True, deferred=True
+    )
 
 
 class TrackEmbeddings(Base):
