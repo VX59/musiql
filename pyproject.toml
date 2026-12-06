@@ -17,6 +17,7 @@ dependencies = [
     "ffprobe>=0.5",
     "joblib>=1.5.3",
     "langchain>=1.4.10",
+    "langchain-openai>=1.7.4",
     "loguru>=0.7.3",
     "mangum>=0.21.0",
     "matplotlib>=3.10.8",
