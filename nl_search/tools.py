@@ -15,7 +15,7 @@ from typing import Literal
 from langchain_core.tools import BaseTool, StructuredTool
 from loguru import logger
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import Select, extract, func
+from sqlalchemy import Select, extract, func, tuple_
 from sqlalchemy.future import select
 
 from database.models import (
@@ -90,7 +90,11 @@ class SearchAlbumsArgs(BaseModel):
 
 
 class AlbumTracksArgs(BaseModel):
-    album_uri: str = Field(..., description="Album uri from search_albums")
+    album_uri: str | None = Field(None, description="Album uri from search_albums")
+    after_track_uri: str | None = Field(
+        None,
+        description="A track uri: use its album and list only the tracks after it",
+    )
 
 
 class ArtistTracksArgs(BaseModel):
@@ -479,12 +483,40 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             empty="no albums found",
         )
 
-    async def get_album_tracks(album_uri: str) -> str:
+    async def get_album_tracks(
+        album_uri: str | None = None, after_track_uri: str | None = None
+    ) -> str:
+        if not album_uri and not after_track_uri:
+            raise ValueError("give album_uri or after_track_uri")
         async with ctx.session_maker() as session:
+            after = None
+            if after_track_uri:
+                after = (
+                    await session.execute(
+                        select(MusiqlRepository).where(
+                            MusiqlRepository.uri == after_track_uri
+                        )
+                    )
+                ).scalar_one_or_none()
+                if after is None:
+                    return "error: track not found"
+                album_uri = after.album_uri
             album = (
                 await session.execute(select(Albums).where(Albums.uri == album_uri))
             ).scalar_one_or_none()
             if album is None:
+                is_track = (
+                    await session.execute(
+                        select(MusiqlRepository.uri).where(
+                            MusiqlRepository.uri == album_uri
+                        )
+                    )
+                ).scalar_one_or_none()
+                if is_track is not None:
+                    return (
+                        "error: that is a track uri, not an album uri. Pass it as "
+                        "after_track_uri to get the rest of its album."
+                    )
                 return "error: album not found"
             artists = await _album_artists(session, [album_uri])
             head = format_rows(
@@ -504,6 +536,12 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 .where(MusiqlRepository.album_uri == album_uri)
                 .order_by(MusiqlRepository.created.asc(), MusiqlRepository.uri)
             )
+            if after is not None:
+                # Album order is insertion order (no track-number column).
+                stmt = stmt.where(
+                    tuple_(MusiqlRepository.created, MusiqlRepository.uri)
+                    > tuple_(after.created, after.uri)
+                )
             body = await _track_list(session, stmt, row_limit)
         return f"{head}\n\n{body}"
 
@@ -738,7 +776,10 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         (
             get_album_tracks,
             AlbumTracksArgs,
-            "List the tracks on one album, in album order.",
+            (
+                "List the tracks on one album, in album order. Pass after_track_uri "
+                "to get the rest of the album after that track."
+            ),
         ),
         (
             get_artist_tracks,

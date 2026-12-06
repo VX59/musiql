@@ -62,18 +62,27 @@ class StructuredOutputFailed(Exception):
     """The model did not produce a valid NLSearchResult after the allowed retry."""
 
 
+def _llm_base_url(url: str) -> str:
+    """ChatOpenAI appends /chat/completions itself; accept a full endpoint URL too."""
+    url = url.rstrip("/")
+    suffix = "/chat/completions"
+    return url.removesuffix(suffix)
+
+
 @lru_cache(maxsize=1)
 def get_llm() -> ChatOpenAI:
     """The worker's single chat model factory. Thinking is disabled on every call."""
     settings = get_settings()
     return ChatOpenAI(
-        base_url=settings.llm_api_url,
+        base_url=_llm_base_url(settings.llm_api_url),
         api_key="none",
         model=settings.llm_model,
         timeout=settings.nl_search_timeout_s,
         temperature=0.7,
         top_p=0.8,
         max_retries=0,
+        # Caps runaway generations (Qwen3 can loop); a final answer needs ~200.
+        max_tokens=512,
         extra_body={
             "chat_template_kwargs": {"enable_thinking": False},
             "top_k": 20,
