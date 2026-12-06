@@ -1,9 +1,5 @@
-import json
-import os
 from functools import lru_cache
 
-import boto3
-from botocore.config import Config
 from pydantic_settings import BaseSettings
 
 
@@ -26,33 +22,14 @@ class Settings(BaseSettings):
     spotify_client_id: str
     spotify_client_secret: str
 
+    llm_api_url: str
+
     env: str
 
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
         case_sensitive = False
-
-
-def get_secret():
-    secret_arn = os.getenv("SECRET_ARN", "musiql/db-credentials")
-    region_name = "us-east-2"
-
-    try:
-        session = boto3.session.Session()
-        client = session.client(
-            service_name="secretsmanager",
-            region_name=region_name,
-            config=Config(read_timeout=5, connect_timeout=5),
-        )
-
-        resp = client.get_secret_value(SecretId=secret_arn)
-        secret = json.loads(resp["SecretString"])
-        print("DEBUG: secret loaded:", secret)
-        return secret
-    except Exception as e:
-        print("ERROR fetching secret:", e)
-        return None
 
 
 @lru_cache
