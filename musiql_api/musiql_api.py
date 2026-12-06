@@ -58,6 +58,31 @@ async def track_history(uri: str, user_id: str, session):
     return new_record.id
 
 
+PRESIGN_EXPIRES = 3600
+
+
+async def presign_record(
+    uri: str, session, s3_service: S3, user_id: str
+) -> tuple[str, str]:
+    stmt = select(MusiqlRepository).where(MusiqlRepository.uri == uri)
+    async with timer_log(label="serve song", extra={"user_id": user_id}):
+        result = await session.execute(stmt)
+
+    record = result.scalars().first()
+
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="record not found"
+        )
+
+    s3_key = f"musiql_dump/{record.uri}.wav"
+
+    async with timer_log(label="get presigned url", extra={"user_id": user_id}):
+        url = s3_service.get_presigned_url(s3_key, expires=PRESIGN_EXPIRES)
+
+    return record.uri, url
+
+
 @musiql_api_router.get("/serve/{uri}")
 async def serve_record(
     uri: str,
@@ -65,28 +90,27 @@ async def serve_record(
     s3_service: S3 = Depends(get_S3),
     user_id: str = Depends(get_current_user),
 ):
-    stmt = select(MusiqlRepository).where(MusiqlRepository.uri == uri)
     async with session_maker() as session:
-        async with timer_log(label="serve song", extra={"user_id": user_id}):
-            result = await session.execute(stmt)
+        record_uri, url = await presign_record(uri, session, s3_service, user_id)
+        history_id = await track_history(record_uri, user_id, session)
 
-        record = result.scalars().first()
+    body = {"url": url}
+    headers = {"Content-Type": "application/json", "X-history-id": str(history_id)}
+    return JSONResponse(content=body, headers=headers)
 
-        if record is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="record not found"
-            )
 
-        history_id = await track_history(record.uri, user_id, session)
-        filename = f"{record.uri}.wav"
-        s3_key = f"musiql_dump/{filename}"
+@musiql_api_router.get("/presign/{uri}")
+async def presign_track(
+    uri: str,
+    session_maker: sessionmaker = Depends(get_session),
+    s3_service: S3 = Depends(get_S3),
+    user_id: str = Depends(get_current_user),
+):
+    uri = uri.removeprefix("record:")
+    async with session_maker() as session:
+        _, url = await presign_record(uri, session, s3_service, user_id)
 
-        async with timer_log(label="get presigned url", extra={"user_id": user_id}):
-            url = s3_service.get_presigned_url(s3_key)
-
-        body = {"url": url}
-        headers = {"Content-Type": "application/json", "X-history-id": str(history_id)}
-        return JSONResponse(content=body, headers=headers)
+    return {"url": url, "expires_in": PRESIGN_EXPIRES}
 
 
 async def select_song(search_term, session_maker: sessionmaker = Depends(get_session)):
