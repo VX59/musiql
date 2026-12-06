@@ -17,10 +17,11 @@ from database.models import (
     UserLirbary,
 )
 from nl_search.context import JobContext
+from nl_search.formatting import TRACK_URI_RE
 from settings import get_settings
 
-# utility.make_uri: urlsafe base64 of 16 random bytes with "=" padding stripped
-URI_PATTERN = re.compile(r"^[A-Za-z0-9_-]{22}$")
+# Only tracks can be queued.
+URI_PATTERN = TRACK_URI_RE
 
 INVALID_FORMAT = "invalid_format"
 NOT_SEEN = "not_seen"
@@ -38,6 +39,18 @@ def is_valid_uri(uri) -> bool:
     return isinstance(uri, str) and URI_PATTERN.fullmatch(uri) is not None
 
 
+_BARE_ID = re.compile(r"^[A-Za-z0-9_-]{22}$")
+
+
+def canonical_uri(uri):
+    """Small models often drop the "record:" prefix; restore it before checking."""
+    if isinstance(uri, str):
+        uri = uri.strip()
+        if _BARE_ID.fullmatch(uri):
+            return f"record:{uri}"
+    return uri
+
+
 def apply_static_rules(
     proposed: Iterable, seen: set[str]
 ) -> tuple[list[str], list[dict]]:
@@ -48,7 +61,7 @@ def apply_static_rules(
     accepted: list[str] = []
     accepted_set: set[str] = set()
     rejected: list[dict] = []
-    for uri in proposed:
+    for uri in map(canonical_uri, proposed):
         if not is_valid_uri(uri):
             rejected.append({"uri": uri, "reason": INVALID_FORMAT})
         elif uri not in seen:

@@ -3,7 +3,11 @@
 import re
 from datetime import datetime, timedelta, timezone
 
-URI_RE = re.compile(r"^[A-Za-z0-9_-]{22}$")
+# Catalog URIs are "<kind>:" + utility.make_uri() (urlsafe base64 of 16 bytes,
+# padding stripped), e.g. record:V5DSB6DmY61iANlkitsE6Q.
+_ID = r"[A-Za-z0-9_-]{22}"
+URI_RE = re.compile(rf"^(?:record|album|artist):{_ID}$")
+TRACK_URI_RE = re.compile(rf"^record:{_ID}$")
 
 TRACK_HEADER = ["uri", "title", "artists", "album", "year", "duration_s"]
 
