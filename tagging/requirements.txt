@@ -1,0 +1,25 @@
+# Dependencies for the audio tagging worker image (Dockerfile.tagger).
+# CPU-only torch: pull wheels from the PyTorch CPU index so no CUDA libs are installed.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# CLAP model + audio decoding
+torch==2.*
+transformers==4.57.*
+librosa>=0.10,<1
+soundfile>=0.12,<1
+numpy==2.2.6
+
+# HTTP (LRCLIB, llama.cpp LLM server)
+requests==2.34.2
+
+# Shared repo modules (settings, database, boto3_tools, utility) — pinned to match requirements.txt
+sqlalchemy==2.1.9
+asyncpg==0.32.0
+pgvector==0.5.1
+boto3==1.44.6
+pydantic==2.14.3
+pydantic-settings==2.16.3
+python-dotenv==1.2.4
+loguru==0.8.0
+# boto3_tools.py and utility.py import fastapi.HTTPException
+fastapi==0.165.0
