@@ -22,7 +22,7 @@ from sqlalchemy import select, update
 from database.db import get_session
 from database.models import MusiqlRepository, TrackEmbeddings
 from tagging import clap
-from tagging.labels import CLAP_MODEL, LABELS_VERSION, select_labels
+from tagging.labels import CLAP_MODEL, LABELS_VERSION, sound_labels
 
 BATCH_SIZE = 100
 
@@ -31,16 +31,19 @@ def rescore_tags(
     tags: dict,
     embedding,
     label_embeddings: dict[str, tuple[list[str], np.ndarray]],
-    scale: float,
 ) -> dict:
     """Return a new tags dict with sound scores and sound labels recomputed from `embedding`.
 
-    Label keys that are neither a current sound category nor a previous one (i.e. the lyric
-    categories) are preserved. The input dict is not modified.
+    Scores are rounded and labels selected with the fixed labels.LOGIT_SCALE, exactly as
+    the worker does (tagging.labels.sound_labels). Label keys that are neither a current
+    sound category nor a previous one (i.e. the lyric categories) are preserved. The input dict is not modified.
     """
     new = copy.deepcopy(tags)
     vector = np.asarray(embedding, dtype=np.float32)
-    scores = clap.score(vector, label_embeddings)
+    instrumental = (new.get("lyrics") or {}).get("status") == "instrumental"
+    scores, labels_from_sound = sound_labels(
+        clap.score(vector, label_embeddings), instrumental
+    )
 
     sound = new.setdefault("sound", {})
     old_sound_categories = set((sound.get("scores") or {}).keys())
@@ -48,23 +51,19 @@ def rescore_tags(
     sound["labels_version"] = LABELS_VERSION
     sound["scores"] = scores
 
-    instrumental = (new.get("lyrics") or {}).get("status") == "instrumental"
-    sound_labels = select_labels(scores, instrumental=instrumental, logit_scale=scale)
-
     dropped = old_sound_categories | set(label_embeddings)
     labels = {
         key: value
         for key, value in (new.get("labels") or {}).items()
         if key not in dropped
     }
-    labels.update(sound_labels)
+    labels.update(labels_from_sound)
     new["labels"] = labels
     return new
 
 
 async def rescore(dry_run: bool = False) -> None:
     label_embeddings = clap.embed_labels()
-    scale = clap.logit_scale()
 
     session_maker = get_session()
     async with session_maker() as session:
@@ -82,20 +81,33 @@ async def rescore(dry_run: bool = False) -> None:
         ).all()
 
     print(f"{len(rows)} tagged tracks with embeddings")
-    updated = skipped = labels_changed = 0
-    pending: list[tuple[str, dict]] = []
+    updated = skipped = labels_changed = conflicts = 0
+    pending: list[tuple[str, dict, dict]] = []
 
     async def flush() -> None:
+        nonlocal updated, conflicts
         if dry_run or not pending:
             pending.clear()
             return
         async with session_maker() as session:
-            for uri, tags in pending:
-                await session.execute(
+            for uri, old_tags, tags in pending:
+                # Only write if tags are unchanged since they were read, so a concurrent
+                # worker update (e.g. a lyrics retry) is never overwritten.
+                result = await session.execute(
                     update(MusiqlRepository)
-                    .where(MusiqlRepository.uri == uri)
+                    .where(
+                        MusiqlRepository.uri == uri,
+                        MusiqlRepository.tags == old_tags,
+                    )
                     .values(tags=tags)
                 )
+                if result.rowcount == 0:
+                    print(
+                        f"warning: {uri} changed meanwhile; not rescored",
+                        file=sys.stderr,
+                    )
+                    updated -= 1
+                    conflicts += 1
             await session.commit()
         pending.clear()
 
@@ -108,10 +120,10 @@ async def rescore(dry_run: bool = False) -> None:
             )
             skipped += 1
             continue
-        new_tags = rescore_tags(tags, embedding, label_embeddings, scale)
+        new_tags = rescore_tags(tags, embedding, label_embeddings)
         if new_tags.get("labels") != tags.get("labels"):
             labels_changed += 1
-        pending.append((uri, new_tags))
+        pending.append((uri, tags, new_tags))
         updated += 1
         if len(pending) >= BATCH_SIZE:
             await flush()
@@ -121,6 +133,7 @@ async def rescore(dry_run: bool = False) -> None:
     print(
         f"{verb} {updated} tracks ({labels_changed} with changed labels), "
         f"skipped {skipped} from another CLAP model"
+        + (f", {conflicts} changed meanwhile (re-run to retry)" if conflicts else "")
     )
 
 

@@ -23,6 +23,10 @@ MIN_LOGIT_SCALE = 10.0
 TOP_K = 3
 RELATIVE_CUTOFF = 0.7
 
+# Sound scores are stored rounded to this many decimals, and labels are always selected
+# from the rounded scores, so the stored scores reproduce the stored labels exactly.
+SCORE_DECIMALS = 4
+
 # One category per line: "name: template | template: label, label, ...".
 # Each label is scored against every template and the text embeddings averaged.
 SOUND_LABELS = """\
@@ -113,3 +117,23 @@ def select_labels(
             label for label in ranked if share[label] >= RELATIVE_CUTOFF * best
         ]
     return kept
+
+
+def round_scores(scores: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+    """Round raw sound scores ({category: {label: cosine}}) to SCORE_DECIMALS for storage."""
+    return {
+        name: {label: round(score, SCORE_DECIMALS) for label, score in category.items()}
+        for name, category in scores.items()
+    }
+
+
+def sound_labels(
+    scores: dict[str, dict[str, float]], instrumental: bool
+) -> tuple[dict[str, dict[str, float]], dict[str, list[str]]]:
+    """Return (rounded scores, sound tags) with the fixed LOGIT_SCALE.
+
+    The one place the worker and `tagging.rescore` turn fresh CLAP scores into stored
+    scores and sound tags, so both produce identical results for the same embedding.
+    """
+    rounded = round_scores(scores)
+    return rounded, select_labels(rounded, instrumental, LOGIT_SCALE)
