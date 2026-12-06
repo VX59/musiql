@@ -1,20 +1,21 @@
 """Read-only tools for the NL search agent.
 
-`build_tools(ctx)` returns LangChain tools bound to one job. The requesting
+`build_tools(ctx)` returns `@tool` functions bound to one job. The requesting
 user's id comes from `ctx` through a closure and is never a tool argument.
-Every call is traced into `ctx.trace`, streamed as a `progress` event, and the
-URIs it returned are added to `ctx.seen_uris` for the validator.
+`ToolTraceMiddleware` records every call into `ctx.trace`, streams it as a
+`progress` event, and adds the URIs it returned to `ctx.seen_uris` for the
+validator.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from typing import Literal
+from typing import Annotated, Literal
 
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool, tool
 from loguru import logger
-from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import Select, extract, func, tuple_
 from sqlalchemy.future import select
 
@@ -47,99 +48,19 @@ NO_TRACKS = "no tracks found"
 
 
 # --------------------------------------------------------------------------- #
-# Argument schemas
+# Argument types (the string in Annotated is the description the LLM sees)
 # --------------------------------------------------------------------------- #
 
-
-class TrackFilters(BaseModel):
-    title: str | None = Field(None, description="Part of the track title")
-    artist: str | None = Field(None, description="Part of an artist name")
-    album: str | None = Field(None, description="Part of the album name")
-    released_after: int | None = Field(
-        None, description="Earliest release year, inclusive"
-    )
-    released_before: int | None = Field(
-        None, description="Latest release year, inclusive"
-    )
-    min_duration_s: int | None = Field(None, description="Minimum length in seconds")
-    max_duration_s: int | None = Field(None, description="Maximum length in seconds")
-    added_by: str | None = Field(None, description="Name of the uploader")
-    limit: int | None = Field(None, description="Maximum number of tracks")
-
-
-class SearchTracksArgs(TrackFilters):
-    in_my_library: bool | None = Field(
-        None,
-        description="true = only tracks in my library, false = only tracks not in it",
-    )
-
-
-class SearchArtistsArgs(BaseModel):
-    name: str = Field(..., description="Part of the artist name")
-
-
-class SearchAlbumsArgs(BaseModel):
-    name: str | None = Field(None, description="Part of the album name")
-    artist: str | None = Field(None, description="Part of an album artist name")
-    released_after: int | None = Field(
-        None, description="Earliest release year, inclusive"
-    )
-    released_before: int | None = Field(
-        None, description="Latest release year, inclusive"
-    )
-
-
-class AlbumTracksArgs(BaseModel):
-    album_uri: str | None = Field(None, description="Album uri from search_albums")
-    after_track_uri: str | None = Field(
-        None,
-        description="A track uri: use its album and list only the tracks after it",
-    )
-
-
-class ArtistTracksArgs(BaseModel):
-    artist_uri: str = Field(..., description="Artist uri from search_artists")
-
-
-class RecentlyAddedArgs(BaseModel):
-    days: int | None = Field(30, description="Look back this many days")
-
-
-class HistoryArgs(BaseModel):
-    since: str | None = Field(
-        None, description="Start of the window: ISO date or relative like 7d or 24h"
-    )
-    until: str | None = Field(
-        None, description="End of the window: ISO date or relative like 1d"
-    )
-    min_plays: int | None = Field(None, description="Minimum plays in the window")
-    skipped: bool | None = Field(
-        None,
-        description="true = only plays I skipped, false = only plays I let run",
-    )
-    skip_threshold: float | None = Field(
-        0.5, description="Fraction of the track below which a play counts as skipped"
-    )
-    order_by: Literal["plays", "recent"] | None = Field(
-        "plays", description="plays = most played first, recent = latest first"
-    )
-
-
-class LastPlayedArgs(BaseModel):
-    n: int | None = Field(5, description="How many recent plays")
-
-
-class SampleArgs(BaseModel):
-    seed_uri: str = Field(..., description="Track uri to start from")
-    n: int | None = Field(10, description="How many tracks, at most 10")
-
-
-class PastSearchesArgs(BaseModel):
-    since: str | None = Field(
-        "30d", description="ISO date or relative like 7d; default 30d"
-    )
-    contains: str | None = Field(None, description="Part of the past search text")
-    limit: int | None = Field(5, description="How many past searches")
+Title = Annotated[str | None, "Part of the track title"]
+Artist = Annotated[str | None, "Part of an artist name"]
+Album = Annotated[str | None, "Part of the album name"]
+ReleasedAfter = Annotated[int | None, "Earliest release year, inclusive"]
+ReleasedBefore = Annotated[int | None, "Latest release year, inclusive"]
+MinDuration = Annotated[int | None, "Minimum length in seconds"]
+MaxDuration = Annotated[int | None, "Maximum length in seconds"]
+AddedBy = Annotated[str | None, "Name of the uploader"]
+Limit = Annotated[int | None, "Maximum number of results"]
+TimeArg = Annotated[str | None, "ISO date or relative like 7d or 24h"]
 
 
 # --------------------------------------------------------------------------- #
@@ -328,27 +249,40 @@ def _record(ctx: JobContext, entry: dict) -> None:
         )
 
 
-def _traced(
-    ctx: JobContext, name: str, fn: Callable[..., Awaitable[str]]
-) -> Callable[..., Awaitable[str]]:
-    async def run(**kwargs) -> str:
+class ToolTraceMiddleware(AgentMiddleware):
+    """Wraps every tool call: turns exceptions into error results for the LLM,
+    records a trace entry, emits `progress`, and collects seen URIs."""
+
+    def __init__(self, ctx: JobContext) -> None:
+        super().__init__()
+        self.ctx = ctx
+
+    async def awrap_tool_call(self, request, handler):
+        ctx = self.ctx
+        call = request.tool_call
+        name = call["name"]
         ctx.step += 1
         step = ctx.step
-        args = {k: v for k, v in kwargs.items() if v is not None}
         started = perf_counter()
         error = None
         try:
-            result = await fn(**kwargs)
+            msg = await handler(request)
         except ValueError as e:
             error = str(e)
-            result = f"error: {e}"
+            msg = _error_message(call, f"error: {e}")
         except Exception as e:  # noqa: BLE001 - errors go back to the LLM
             logger.exception(f"nl_search tool {name} failed", extra={"job": ctx.job_id})
             error = f"{type(e).__name__}: {e}"
-            result = f"error: {name} failed ({type(e).__name__})"
+            msg = _error_message(call, f"error: {name} failed ({type(e).__name__})")
 
-        if error is None and result.startswith("error:"):
-            error = result[len("error:") :].strip()
+        result = msg.content if isinstance(msg, ToolMessage) else ""
+        if not isinstance(result, str):
+            result = str(result)
+        if error is None and (
+            getattr(msg, "status", None) == "error" or result.startswith("error:")
+        ):
+            # status="error" here means ToolNode rejected the arguments.
+            error = result.removeprefix("error:").strip()
         if error is None:
             ctx.seen_uris.update(extract_uris(result))
 
@@ -357,46 +291,23 @@ def _traced(
             {
                 "step": step,
                 "tool": name,
-                "args": args,
-                "result_count": count_rows(result),
+                "args": {
+                    k: v for k, v in (call.get("args") or {}).items() if v is not None
+                },
+                "result_count": count_rows(result) if error is None else 0,
                 "result_preview": result[:PREVIEW_CHARS],
                 "truncated": is_truncated(result),
                 "duration_ms": int((perf_counter() - started) * 1000),
                 "error": error,
             },
         )
-        return result
-
-    run.__name__ = name
-    return run
+        return msg
 
 
-def _validation_handler(ctx: JobContext, name: str) -> Callable[[Exception], str]:
-    def handle(exc: Exception) -> str:
-        if isinstance(exc, ValidationError):
-            detail = "; ".join(
-                f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
-                for err in exc.errors()
-            )
-        else:
-            detail = str(exc)
-        ctx.step += 1
-        _record(
-            ctx,
-            {
-                "step": ctx.step,
-                "tool": name,
-                "args": {},
-                "result_count": 0,
-                "result_preview": "",
-                "truncated": False,
-                "duration_ms": 0,
-                "error": f"bad arguments: {detail}",
-            },
-        )
-        return f"error: bad arguments: {detail}"
-
-    return handle
+def _error_message(call: dict, content: str) -> ToolMessage:
+    return ToolMessage(
+        content=content, name=call["name"], tool_call_id=call["id"], status="error"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -408,18 +319,24 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
     row_limit = get_settings().nl_search_tool_row_limit
     user_id = ctx.user_id
 
+    @tool
     async def search_tracks(
-        title=None,
-        artist=None,
-        album=None,
-        released_after=None,
-        released_before=None,
-        min_duration_s=None,
-        max_duration_s=None,
-        added_by=None,
-        in_my_library=None,
-        limit=None,
+        title: Title = None,
+        artist: Artist = None,
+        album: Album = None,
+        released_after: ReleasedAfter = None,
+        released_before: ReleasedBefore = None,
+        min_duration_s: MinDuration = None,
+        max_duration_s: MaxDuration = None,
+        added_by: AddedBy = None,
+        in_my_library: Annotated[
+            bool | None,
+            "true = only tracks in my library, false = only tracks not in it",
+        ] = None,
+        limit: Limit = None,
     ) -> str:
+        """Search all tracks by title, artist, album, release year, length or
+        uploader. With no filters it returns the newest tracks."""
         filters = locals()
         stmt = _apply_track_filters(_track_uri_stmt(), filters)
         if in_my_library is True:
@@ -430,7 +347,9 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         async with ctx.session_maker() as session:
             return await _track_list(session, stmt, _cap(limit, row_limit))
 
-    async def search_artists(name: str) -> str:
+    @tool
+    async def search_artists(name: Annotated[str, "Part of the artist name"]) -> str:
+        """Find artists by name and get their uri and number of tracks."""
         track_count = func.count(RecordArtistAssociation.record_uri)
         stmt = (
             select(Artists.uri, Artists.artist_name, track_count)
@@ -452,9 +371,14 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             empty="no artists found",
         )
 
+    @tool
     async def search_albums(
-        name=None, artist=None, released_after=None, released_before=None
+        name: Annotated[str | None, "Part of the album name"] = None,
+        artist: Annotated[str | None, "Part of an album artist name"] = None,
+        released_after: ReleasedAfter = None,
+        released_before: ReleasedBefore = None,
     ) -> str:
+        """Find albums by name, artist or release year and get their uri."""
         stmt = select(
             Albums.uri, Albums.album_name, Albums.release_date, Albums.total_tracks
         )
@@ -483,9 +407,15 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             empty="no albums found",
         )
 
+    @tool
     async def get_album_tracks(
-        album_uri: str | None = None, after_track_uri: str | None = None
+        album_uri: Annotated[str | None, "Album uri from search_albums"] = None,
+        after_track_uri: Annotated[
+            str | None, "A track uri: use its album and list only the tracks after it"
+        ] = None,
     ) -> str:
+        """List the tracks on one album, in album order. Pass after_track_uri to
+        get the rest of the album after that track."""
         if not album_uri and not after_track_uri:
             raise ValueError("give album_uri or after_track_uri")
         async with ctx.session_maker() as session:
@@ -545,7 +475,11 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             body = await _track_list(session, stmt, row_limit)
         return f"{head}\n\n{body}"
 
-    async def get_artist_tracks(artist_uri: str) -> str:
+    @tool
+    async def get_artist_tracks(
+        artist_uri: Annotated[str, "Artist uri from search_artists"],
+    ) -> str:
+        """List the tracks by one artist."""
         async with ctx.session_maker() as session:
             artist = (
                 await session.execute(select(Artists).where(Artists.uri == artist_uri))
@@ -575,7 +509,11 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             body = await _track_list(session, stmt, row_limit)
         return f"{head}\n\n{body}"
 
-    async def get_recently_added(days=30) -> str:
+    @tool
+    async def get_recently_added(
+        days: Annotated[int | None, "Look back this many days"] = 30,
+    ) -> str:
+        """List tracks added to the catalog in the last few days, newest first."""
         days = 30 if days is None else max(1, int(days))
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
         stmt = (
@@ -586,17 +524,20 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         async with ctx.session_maker() as session:
             return await _track_list(session, stmt, row_limit)
 
+    @tool
     async def get_my_library(
-        title=None,
-        artist=None,
-        album=None,
-        released_after=None,
-        released_before=None,
-        min_duration_s=None,
-        max_duration_s=None,
-        added_by=None,
-        limit=None,
+        title: Title = None,
+        artist: Artist = None,
+        album: Album = None,
+        released_after: ReleasedAfter = None,
+        released_before: ReleasedBefore = None,
+        min_duration_s: MinDuration = None,
+        max_duration_s: MaxDuration = None,
+        added_by: AddedBy = None,
+        limit: Limit = None,
     ) -> str:
+        """Search the tracks in my library by title, artist, album, release year,
+        length or uploader."""
         filters = locals()
         stmt = (
             _apply_track_filters(_track_uri_stmt(), filters)
@@ -607,14 +548,24 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         async with ctx.session_maker() as session:
             return await _track_list(session, stmt, _cap(limit, row_limit))
 
+    @tool
     async def get_my_history(
-        since=None,
-        until=None,
-        min_plays=None,
-        skipped=None,
-        skip_threshold=0.5,
-        order_by="plays",
+        since: TimeArg = None,
+        until: TimeArg = None,
+        min_plays: Annotated[int | None, "Minimum plays in the window"] = None,
+        skipped: Annotated[
+            bool | None, "true = only plays I skipped, false = only plays I let run"
+        ] = None,
+        skip_threshold: Annotated[
+            float | None, "Fraction of the track below which a play counts as skipped"
+        ] = 0.5,
+        order_by: Annotated[
+            Literal["plays", "recent"] | None,
+            "plays = most played first, recent = latest first",
+        ] = "plays",
     ) -> str:
+        """Summarize what I listened to in a time window, with play counts. Use
+        skipped to find tracks I skipped or let play."""
         threshold = 0.5 if skip_threshold is None else float(skip_threshold)
         plays = func.count(MusiqlHistory.id).label("plays")
         avg_fraction = func.avg(MusiqlHistory.duration_played).label("avg_fraction")
@@ -655,7 +606,11 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             more=more,
         )
 
-    async def get_last_played(n=5) -> str:
+    @tool
+    async def get_last_played(
+        n: Annotated[int | None, "How many recent plays"] = 5,
+    ) -> str:
+        """List the tracks I played most recently, newest first."""
         n = _cap(n, row_limit, default=5)
         stmt = (
             select(
@@ -679,7 +634,13 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             extras=[[r.listened_at, float(r.duration_played)] for r in rows],
         )
 
-    async def sample_from_my_model(seed_uri: str, n=10) -> str:
+    @tool
+    async def sample_from_my_model(
+        seed_uri: Annotated[str, "Track uri to start from"],
+        n: Annotated[int | None, "How many tracks, at most 10"] = 10,
+    ) -> str:
+        """Get tracks my listening habits suggest after a seed track. Use for
+        'more like this' requests."""
         n = _cap(n, min(MAX_SAMPLE, row_limit), default=MAX_SAMPLE)
         async with ctx.session_maker() as session:
             model_uri = (
@@ -716,7 +677,15 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             return note + NO_TRACKS
         return note + format_tracks(tracks)
 
-    async def get_my_past_searches(since="30d", contains=None, limit=5) -> str:
+    @tool
+    async def get_my_past_searches(
+        since: Annotated[
+            str | None, "ISO date or relative like 7d; default 30d"
+        ] = "30d",
+        contains: Annotated[str | None, "Part of the past search text"] = None,
+        limit: Annotated[int | None, "How many past searches"] = 5,
+    ) -> str:
+        """List my earlier searches and the tracks they returned."""
         limit = _cap(limit, row_limit, default=5)
         stmt = (
             select(
@@ -754,86 +723,16 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             blocks.append(f"(+{more} more searches)")
         return "\n\n".join(blocks)
 
-    specs = [
-        (
-            search_tracks,
-            SearchTracksArgs,
-            (
-                "Search all tracks by title, artist, album, release year, length or uploader. "
-                "With no filters it returns the newest tracks."
-            ),
-        ),
-        (
-            search_artists,
-            SearchArtistsArgs,
-            "Find artists by name and get their uri and number of tracks.",
-        ),
-        (
-            search_albums,
-            SearchAlbumsArgs,
-            "Find albums by name, artist or release year and get their uri.",
-        ),
-        (
-            get_album_tracks,
-            AlbumTracksArgs,
-            (
-                "List the tracks on one album, in album order. Pass after_track_uri "
-                "to get the rest of the album after that track."
-            ),
-        ),
-        (
-            get_artist_tracks,
-            ArtistTracksArgs,
-            "List the tracks by one artist.",
-        ),
-        (
-            get_recently_added,
-            RecentlyAddedArgs,
-            "List tracks added to the catalog in the last few days, newest first.",
-        ),
-        (
-            get_my_library,
-            TrackFilters,
-            (
-                "Search the tracks in my library by title, artist, album, release year, "
-                "length or uploader."
-            ),
-        ),
-        (
-            get_my_history,
-            HistoryArgs,
-            (
-                "Summarize what I listened to in a time window, with play counts. "
-                "Use skipped to find tracks I skipped or let play."
-            ),
-        ),
-        (
-            get_last_played,
-            LastPlayedArgs,
-            "List the tracks I played most recently, newest first.",
-        ),
-        (
-            sample_from_my_model,
-            SampleArgs,
-            (
-                "Get tracks my listening habits suggest after a seed track. "
-                "Use for 'more like this' requests."
-            ),
-        ),
-        (
-            get_my_past_searches,
-            PastSearchesArgs,
-            "List my earlier searches and the tracks they returned.",
-        ),
-    ]
-
     return [
-        StructuredTool.from_function(
-            coroutine=_traced(ctx, fn.__name__, fn),
-            name=fn.__name__,
-            description=description,
-            args_schema=schema,
-            handle_validation_error=_validation_handler(ctx, fn.__name__),
-        )
-        for fn, schema, description in specs
+        search_tracks,
+        search_artists,
+        search_albums,
+        get_album_tracks,
+        get_artist_tracks,
+        get_recently_added,
+        get_my_library,
+        get_my_history,
+        get_last_played,
+        sample_from_my_model,
+        get_my_past_searches,
     ]

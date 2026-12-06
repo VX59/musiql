@@ -27,7 +27,7 @@ from nl_search import log, validator
 from nl_search.context import JobContext
 from nl_search.formatting import count_rows, extract_uris
 from nl_search.prompt import FINAL_TOOL_NAME, PROMPT_VERSION, build_system_prompt
-from nl_search.tools import build_tools
+from nl_search.tools import ToolTraceMiddleware, build_tools
 from nl_search.validator import NLSearchResult
 from settings import get_settings
 
@@ -198,7 +198,7 @@ async def _run_agent(ctx: JobContext, mw: JobMiddleware) -> NLSearchResult:
             handle_errors=mw.on_structured_error,
             tool_message_content="Answer recorded.",
         ),
-        middleware=[mw],
+        middleware=[mw, ToolTraceMiddleware(ctx)],
         name="nl_search",
     )
     config = {"recursion_limit": recursion_limit(settings.nl_search_max_steps)}
