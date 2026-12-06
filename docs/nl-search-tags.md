@@ -71,8 +71,12 @@ Why enums rather than one free-text `tags: list[str]`:
 The filter is written as JSONB containment, so the GIN index can serve it ([§6](#6-indexes)):
 
 ```python
+def _tag_labels():
+    # tags -> 'labels', spelled out so it matches the index expression (§6)
+    return MusiqlRepository.tags.op("->", return_type=JSONB)(literal_column("'labels'"))
+
 def _apply_tag_filters(stmt, filters: dict) -> Select:
-    labels = MusiqlRepository.tags["labels"]          # tags -> 'labels'
+    labels = _tag_labels()
     stmt = stmt.where(MusiqlRepository.tags["status"].astext == "done")
     for category in ALL_CATEGORIES:
         wanted = filters.get(category)
@@ -198,7 +202,7 @@ CREATE INDEX ix_music_repository_tag_labels
 ```
 
 - `jsonb_path_ops` supports `@>` and is smaller than the default `jsonb_ops`. Tag filters only use `@>` ([§3](#3-tag-arguments-are-generated-enums)).
-- The expression must be exactly `tags -> 'labels'`, which is what `MusiqlRepository.tags["labels"]` compiles to, or the planner won't use it.
+- The expression must be exactly `tags -> 'labels'` or the planner won't use it. `MusiqlRepository.tags["labels"]` does not produce that: SQLAlchemy 2.0 compiles it to the PG14 subscript form `tags['labels']`, which the planner treats as a different expression. The tools use a `_tag_labels()` helper that emits `tags -> 'labels'` explicitly with `.op("->")` and a literal key (not a bind parameter, so generic plans match too).
 - At about 900 rows Postgres will usually seq-scan anyway. The index is there for when the library grows.
 
 **No HNSW index yet.** When `track_embeddings` reaches the tens of thousands, add `USING hnsw (embedding vector_cosine_ops)`. At that point, `search_similar`'s filters combine with HNSW through pgvector's iterative scan (`SET hnsw.iterative_scan = relaxed_order`, pgvector ≥ 0.8). Without it, a filtered HNSW query can return fewer than `limit` rows.

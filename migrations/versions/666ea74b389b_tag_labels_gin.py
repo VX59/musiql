@@ -19,8 +19,9 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     """Upgrade schema."""
-    # The expression must match what MusiqlRepository.tags["labels"] compiles to
-    # (tags -> 'labels') or the planner won't use it. jsonb_path_ops serves @>.
+    # The expression must match nl_search.tools._tag_labels() (tags -> 'labels'),
+    # not the subscript tags['labels'], or the planner won't use it.
+    # jsonb_path_ops serves @>.
     op.execute(
         "CREATE INDEX ix_music_repository_tag_labels "
         "ON music_repository USING gin ((tags -> 'labels') jsonb_path_ops)"
