@@ -5,7 +5,7 @@ from datetime import datetime
 from settings import get_settings
 
 # Bump whenever the prompt text changes; stored on every NLSearchLog row.
-PROMPT_VERSION = "v4"
+PROMPT_VERSION = "v6"
 
 FINAL_TOOL_NAME = "NLSearchResult"
 
@@ -38,8 +38,9 @@ after_track_uri set to that track's uri.
 9. When done, call the {final_tool} tool exactly once with:
    - uris: the chosen track URIs, in play order (may be empty)
    - reason: one or two short sentences for the user explaining the choice.
-10. "Sounds like X" / "similar to X": find X's uri, then call search_similar. \
-"What I usually play after X": sample_from_my_model.
+10. "Sounds like X" / "similar to X": call search_similar with seed_title=X (and \
+seed_artist if the user named one). "What I usually play after X": call \
+sample_from_my_model the same way. Never write a uri yourself.
 11. Prefer one call with several filters over several calls you combine yourself, \
 e.g. search_by_tags with in_my_library=true rather than search_by_tags plus \
 get_my_library.

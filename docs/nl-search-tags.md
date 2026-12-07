@@ -221,6 +221,26 @@ Bump `PROMPT_VERSION` to `"v4"`. Rule 5 is replaced, and two rules are added:
 
 Rule numbers 6–9 stay the same, so the existing trace and log analysis still lines up.
 
+### v5: URIs constrained by the grammar
+
+The first end-to-end run showed the model inventing seed URIs instead of looking tracks up. In one run it generated `spotify:track:0q69n5k2…` and repeated it until `max_tokens` cut the tool call off mid-JSON, so llama.cpp returned a 500 error after about 28 s of wasted generation. Three fixes:
+
+- **URI patterns in the tool schemas.** Every URI argument (`seed_uris`, `seed_uri`, `album_uri`, `after_track_uri`, `artist_uri`) and `NLSearchResult.uris` has a JSON-schema `pattern`: `^record:[A-Za-z0-9_-]{22}$`, or the `album:` / `artist:` form. llama.cpp compiles the pattern into the tool-call grammar. A test against the server confirmed that the model can then only write `record:` plus exactly 22 characters, so invented prefixes and runaway strings can't happen. The patterns live in `nl_search/formatting.py`.
+- **Unknown seeds are errors.** `search_similar` and `sample_from_my_model` return `error: unknown track uri. Find the track with search_tracks first…` when the seed isn't in the catalog. Before this, `sample_from_my_model` silently random-walked from an unknown seed. When only some seeds are unknown, `search_similar` adds a `note:` line and ignores them.
+- **Rule 10 (prompt v5)** now says to find X with `search_tracks` first and never write a uri yourself.
+
+### v6: seed by title, not by uri
+
+The v5 fixes worked as designed, but "similar to lately" still failed. The model invented a well-formed seed uri and got the unknown-uri error. It then called `search_tracks(title="lately", artist="lately")`. All filters must match, so that found nothing, and the model gave up. The weak step was the round trip of finding a uri and then reusing it, so the tools now do that step themselves:
+
+- **`seed_title` / `seed_artist`** on `search_similar` and `sample_from_my_model`. The tool resolves the track itself, so "similar to X" is one call. Seed uris are still accepted (`seed_uris` / `seed_uri`), e.g. for `get_last_played` results.
+  - Exact title matches rank first, then the shortest title.
+  - A title like "Lately by Mike Sherm" is split into title and artist. If title plus artist finds nothing, the title alone is tried.
+  - The result starts with `note: seed is 'Lately' by Mike Sherm (record:…)` and lists up to 3 other candidates.
+- **`search_tracks`**: when several text filters match nothing, it returns `no tracks found; all filters must match together. Try again with only title or only artist.`
+- **Unrequested filters**: the `in_my_library` description says to set it only when the user asks about their own library. `search_similar`'s description says to add filters only when the user asks for them.
+- **Rule 10 (prompt v6)**: call `search_similar` / `sample_from_my_model` with `seed_title=X`.
+
 ---
 
 ## 8. Later

@@ -10,6 +10,13 @@ URI_RE = re.compile(rf"^(?:record|album|artist):{_ID}$")
 TRACK_URI_RE = re.compile(rf"^record:{_ID}$")
 _BARE_ID_RE = re.compile(rf"^{_ID}$")
 
+# JSON-schema patterns for URI tool arguments. llama.cpp compiles them into the
+# tool-call grammar, so the model can only write well-formed URIs of the right kind
+# (no "spotify:track:…" inventions, no runaway strings).
+TRACK_URI_PATTERN = rf"^record:{_ID}$"
+ALBUM_URI_PATTERN = rf"^album:{_ID}$"
+ARTIST_URI_PATTERN = rf"^artist:{_ID}$"
+
 
 def with_kind(uri, kind: str):
     """Restore a dropped "<kind>:" prefix (small models often strip it)."""

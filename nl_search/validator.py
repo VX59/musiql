@@ -1,9 +1,10 @@
 """Structured output model, URI validation (doc section 7.2), and track hydration."""
 
 from collections.abc import Iterable
+from typing import Annotated
 
 from loguru import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import and_
 from sqlalchemy.future import select
 from sqlalchemy.orm import sessionmaker
@@ -16,7 +17,7 @@ from database.models import (
     UserLirbary,
 )
 from nl_search.context import JobContext
-from nl_search.formatting import TRACK_URI_RE, with_kind
+from nl_search.formatting import TRACK_URI_PATTERN, TRACK_URI_RE, with_kind
 from settings import get_settings
 
 # Only tracks can be queued.
@@ -30,7 +31,9 @@ OVER_CAP = "over_cap"
 
 
 class NLSearchResult(BaseModel):
-    uris: list[str]  # ordered: index 0 plays first
+    # Ordered: index 0 plays first. The pattern goes into the llama.cpp grammar, so
+    # the model can only write well-formed track URIs here.
+    uris: list[Annotated[str, Field(pattern=TRACK_URI_PATTERN)]]
     reason: str  # one or two sentences shown to the user
 
 
