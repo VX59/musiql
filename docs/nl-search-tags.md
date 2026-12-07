@@ -40,17 +40,30 @@ Each tag category becomes one tool argument typed as `list[Literal[...]]`. The l
 ```python
 # nl_search/tag_args.py  (no torch: labels.py is plain Python)
 from typing import Annotated, Literal
-from tagging.labels import SOUND_LABELS, LYRIC_LABELS, parse_sound_labels, parse_lyric_labels
+from tagging.labels import (
+    SOUND_LABELS,
+    LYRIC_LABELS,
+    parse_sound_labels,
+    parse_lyric_labels,
+)
 
-SOUND_CATEGORIES = {name: labels for name, _, labels in parse_sound_labels(SOUND_LABELS)}
-LYRIC_CATEGORIES = {name: labels for name, _, labels in parse_lyric_labels(LYRIC_LABELS)}
+SOUND_CATEGORIES = {
+    name: labels for name, _, labels in parse_sound_labels(SOUND_LABELS)
+}
+LYRIC_CATEGORIES = {
+    name: labels for name, _, labels in parse_lyric_labels(LYRIC_LABELS)
+}
+
 
 def _arg(labels: list[str], desc: str):
     return Annotated[list[Literal[tuple(labels)]] | None, desc]
 
+
 Mood = _arg(SOUND_CATEGORIES["mood"], "Moods; any of them may match")
-Era = _arg(SOUND_CATEGORIES["era"],
-           "Decade the track SOUNDS like, not its release date (use released_after/before for that)")
+Era = _arg(
+    SOUND_CATEGORIES["era"],
+    "Decade the track SOUNDS like, not its release date (use released_after/before for that)",
+)
 # … one per category
 ```
 
@@ -63,7 +76,7 @@ Why enums rather than one free-text `tags: list[str]`:
 
 **Semantics** (shared by both tools):
 - Labels **within** a category are OR'd: `mood: [dark, eerie]` means dark *or* eerie.
-- **Across** categories they are AND'd: `mood: [dark], energy: [high energy]` means both.
+- **Across** categories, `search_similar` ANDs them: `mood: [dark], energy: [high energy]` means both. `search_by_tags` uses `require` instead ([§4](#4-search_by_tags), prompt v8).
 - Only rows with `tags->>'status' = 'done'` match. Untagged and failed rows never appear.
 - Filtering on a lyric category (`themes`, `sentiment`, `lyric_style`) only matches tracks that have lyric tags. Instrumentals, tracks with no lyrics found and `llm_failed` rows drop out. That is correct: they have no themes.
 - Filtering on `vocals` excludes instrumentals, because the tagger drops `vocals` for them.
@@ -74,6 +87,7 @@ The filter is written as JSONB containment, so the GIN index can serve it ([§6]
 def _tag_labels():
     # tags -> 'labels', spelled out so it matches the index expression (§6)
     return MusiqlRepository.tags.op("->", return_type=JSONB)(literal_column("'labels'"))
+
 
 def _apply_tag_filters(stmt, filters: dict) -> Select:
     labels = _tag_labels()
@@ -100,11 +114,32 @@ Searches the whole catalog by tags, optionally narrowed by artist, year and libr
 | `artist` | str | Substring of any credited artist |
 | `released_after` / `released_before` | int (year) | Real release year from `Albums.release_date` |
 | `in_my_library` | bool | `true` = only my library, `false` = exclude it |
+| `require` | list of category names | Categories that must match. All other requested categories only rank the results |
 | `limit` | int | ≤ row limit |
 
 At least one tag argument is **required**. Called with none, the tool raises `ValueError("give at least one tag; use search_tracks for other filters")`, and the middleware returns that to the model as an error.
 
-**Ranking.** We stored every label's raw cosine score in `sound.scores`, so results come back "most X first", not newest first:
+**Required and preferred categories (prompt v8).** All categories used to be AND'd. A 4B model piles on tags ("lo-fi hip hop, 2010s, chill, laid back, lo-fi, partying, storytelling"), and with AND that matched 0 or 1 tracks. A full and/or tree of tags was tried and rejected for two reasons. LangChain inlines the label enum at every level of the tree, so the schema came to about 6,000 tokens, which doesn't fit in the 8k context. And the model put every leaf under `all` anyway. The model now marks only the must-haves:
+- **Categories in `require`** must all match (AND).
+- **Other requested categories are preferences.** With no required category, a track must match at least one of them. With required categories, preferences only rank.
+- **Ranking order:** number of preferences matched, then the CLAP score sum (below), then `uri`.
+- **A required category with no labels** is ignored. If `require` is the only tag argument, the error names the missing labels and gives an example (`style=['trap', 'drill', 'street rap'] together with require=['style']`). Before that, the model repeated the bare `require` call 4 times.
+- **An empty result** says which must-match categories and filters ruled everything out, and suggests requiring fewer.
+
+| Request | Call |
+|---|---|
+| "chill stuff to smoke to" | `mood=[chill], energy=[laid back], production=[lo-fi]`: best matches first |
+| "dark trap" | `style=[trap], mood=[dark], require=[style]`: only trap, darkest first |
+| "sad songs about heartbreak" | `themes=[heartbreak], mood=[sad], require=[themes]`: only heartbreak songs, sad ones first |
+
+**Keeping the model's calls small (prompt v9).** The model tended to fill every tag category, including ones the request never implied (piano, lo-fi and positive sentiment for "play ghetto music"), and then require all of them. Writing that took about 160 tokens (~9 s), the call found nothing, and the model had to retry. The fixes:
+- **Grammar-enforced caps:** at most 3 labels per category and at most 2 entries in `require` (`maxItems`).
+- **Prompt and description:** "only the categories the user's words imply, usually 1 to 3". The prompt example uses an unrelated genre ("sad piano songs"), because a 4B model copies its example. With "dark trap" as the example, "ghetto music" came back as dark trap.
+- **`require` is the first argument.** llama.cpp's grammar makes the model write tool arguments in schema order. With `require` last, a model that started with `require` could add nothing after it. It then repeated `search_by_tags(require=[style])` 11 times until the step limit. With `require` first, it writes the requirement and then the labels.
+
+Result: "play ghetto music" went from 30.8 s (2 tool calls, 283 tokens of arguments) to 10.7 s (1 call).
+
+**CLAP score tie-break.** We stored every label's raw cosine score in `sound.scores`, so results come back "most X first", not newest first:
 
 ```
 rank = Σ over requested sound categories of  max(score of each requested label in that category)
@@ -162,9 +197,11 @@ Finds the tracks whose CLAP embeddings are closest to one or more seed tracks.
 async def similar_tracks(
     session, uris: list[str], limit: int = 10, where: Sequence[ColumnElement] = ()
 ) -> list[tuple[str, float]]:
-    src = select(func.avg(TrackEmbeddings.embedding).label("v")).where(
-        TrackEmbeddings.uri.in_(uris)
-    ).scalar_subquery()
+    src = (
+        select(func.avg(TrackEmbeddings.embedding).label("v"))
+        .where(TrackEmbeddings.uri.in_(uris))
+        .scalar_subquery()
+    )
     distance = TrackEmbeddings.embedding.cosine_distance(src).label("distance")
     stmt = (
         select(TrackEmbeddings.uri, distance)

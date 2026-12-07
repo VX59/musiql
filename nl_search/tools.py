@@ -3,11 +3,11 @@
 `build_tools(ctx)` returns `@tool` functions bound to one job. The requesting
 user's id comes from `ctx` through a closure and is never a tool argument.
 `ToolTraceMiddleware` records every call into `ctx.trace`, streams it as a
-`progress` event, and adds the URIs it returned to `ctx.seen_uris` for the
-validator.
+`progress` event, and replaces every catalog URI in a result with a short per-job id
+(`ctx.refs`, docs/nl-search-latency.md section 3). Tools take those ids as arguments
+and resolve them with `_uri`.
 """
 
-import asyncio
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Annotated, Literal
@@ -21,6 +21,7 @@ from sqlalchemy import (
     ColumnElement,
     Float,
     Select,
+    case,
     cast,
     extract,
     func,
@@ -35,31 +36,37 @@ from database.models import (
     AlbumArtistAssociation,
     Albums,
     Artists,
-    Models,
     MusiqlHistory,
     MusiqlRepository,
     NLSearchLog,
     RecordArtistAssociation,
     UserLirbary,
 )
-from database.similarity import embedded_uris, similar_tracks
+from database.similarity import (
+    contains,
+    embedded_uris,
+    seed_candidates,
+    similar_tracks,
+    track_artist_matches,
+)
 from settings import get_settings
 
 from .context import JobContext
 from .formatting import (
-    ALBUM_URI_PATTERN,
-    ARTIST_URI_PATTERN,
-    TRACK_URI_PATTERN,
+    ALBUM_ID_PATTERN,
+    ARTIST_ID_PATTERN,
+    TRACK_ID_PATTERN,
     count_rows,
-    extract_uris,
     format_rows,
     format_tracks,
     is_truncated,
     parse_time,
-    with_kind,
+    song_key,
+    uris_to_ids,
 )
 from .tag_args import (
     ALL_CATEGORIES,
+    LYRIC_CATEGORIES,
     SOUND_CATEGORIES,
     Drums,
     Energy,
@@ -68,6 +75,7 @@ from .tag_args import (
     LyricStyle,
     Mood,
     Production,
+    Require,
     Sentiment,
     Style,
     Themes,
@@ -75,13 +83,27 @@ from .tag_args import (
 )
 
 PREVIEW_CHARS = 500
-MAX_SAMPLE = 10
 NO_TRACKS = "no tracks found"
 UNKNOWN_SEED = (
-    "error: unknown track uri. Pass the song's title as seed_title (and its artist "
-    "as seed_artist) instead."
+    "error: that track is no longer in the catalog. Pass the song's title as "
+    "seed_title (and its artist as seed_artist) instead."
 )
 NO_SEED_MATCH = "error: no track matches that seed_title / seed_artist"
+
+
+def _no_tag_matches(required: list[str], other_filters: list[str]) -> str:
+    """Empty search_by_tags result that tells the LLM how to retry: only required
+    categories and the non-tag filters can rule every track out."""
+    musts = required + other_filters
+    if not musts:
+        return NO_TRACKS
+    return (
+        f"no tracks found; nothing matches everything that must match "
+        f"({', '.join(musts)}). Try again with fewer categories in require, and "
+        "leave out filters the user did not ask for."
+    )
+
+
 NO_TRACKS_MULTI = (
     "no tracks found; all filters must match together. Try again with only title "
     "or only artist."
@@ -93,7 +115,7 @@ NO_TRACKS_MULTI = (
 # --------------------------------------------------------------------------- #
 
 Title = Annotated[str | None, "Part of the track title"]
-TrackUri = Annotated[str, Field(pattern=TRACK_URI_PATTERN)]
+TrackId = Annotated[str, Field(pattern=TRACK_ID_PATTERN)]
 Artist = Annotated[
     str | None, "Part of an artist or band name (any credited artist, incl. features)"
 ]
@@ -119,9 +141,7 @@ MAX_SEEDS = 5
 # --------------------------------------------------------------------------- #
 
 
-def _like(column, text: str):
-    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return column.ilike(f"%{escaped}%", escape="\\")
+_like = contains
 
 
 def _cap(limit: int | None, row_limit: int, default: int | None = None) -> int:
@@ -130,16 +150,7 @@ def _cap(limit: int | None, row_limit: int, default: int | None = None) -> int:
     return max(1, min(int(limit), row_limit))
 
 
-def _track_artist_matches(text: str):
-    return (
-        select(RecordArtistAssociation.record_uri)
-        .join(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
-        .where(
-            RecordArtistAssociation.record_uri == MusiqlRepository.uri,
-            _like(Artists.artist_name, text),
-        )
-        .exists()
-    )
+_track_artist_matches = track_artist_matches
 
 
 def _album_artist_matches(text: str):
@@ -160,6 +171,29 @@ def _in_library(user_id: str):
         .where(
             UserLirbary.user_id == user_id,
             UserLirbary.record_id == MusiqlRepository.uri,
+        )
+        .exists()
+    )
+
+
+def _played(user_id: str, uri_col=MusiqlRepository.uri):
+    """EXISTS: the user has played the track at `uri_col`. Any play counts, even
+    a skip. The /history scope filter."""
+    return (
+        select(MusiqlHistory.id)
+        .where(MusiqlHistory.user_id == user_id, MusiqlHistory.uri == uri_col)
+        .exists()
+    )
+
+
+def _album_played(user_id: str):
+    """EXISTS: the user has played a track on the album in the enclosing query."""
+    return (
+        select(MusiqlHistory.id)
+        .join(MusiqlRepository, MusiqlRepository.uri == MusiqlHistory.uri)
+        .where(
+            MusiqlHistory.user_id == user_id,
+            MusiqlRepository.album_uri == Albums.uri,
         )
         .exists()
     )
@@ -219,6 +253,35 @@ def _tag_conditions(filters: dict) -> list[ColumnElement]:
                 or_(*(labels.contains({category: [label]}) for label in wanted))
             )
     return conditions
+
+
+def _tag_query(
+    filters: dict, require: list[str] | None
+) -> tuple[list[ColumnElement], ColumnElement | None]:
+    """search_by_tags' filter and match count: categories in `require` must all
+    match; the other requested categories are preferences. With no required
+    category a track must match at least one preference; with some, preferences
+    only rank. Labels within a category are alternatives.
+
+    Returns (WHERE conditions, number of preferences matched or None).
+    """
+    labels = _tag_labels()
+
+    def matches(category: str) -> ColumnElement:
+        return or_(*(labels.contains({category: [l]}) for l in filters[category]))
+
+    requested = [c for c in ALL_CATEGORIES if filters.get(c)]
+    required = [c for c in requested if c in (require or [])]
+    preferred = [c for c in requested if c not in required]
+    conditions = [MusiqlRepository.tags["status"].astext == "done"]
+    conditions += [matches(c) for c in required]
+    if preferred and not required:
+        conditions.append(or_(*(matches(c) for c in preferred)))
+    count = None
+    if preferred:
+        hits = [case((matches(c), 1), else_=0) for c in preferred]
+        count = sum(hits[1:], hits[0])
+    return conditions, count
 
 
 def _tag_rank(filters: dict):
@@ -286,6 +349,20 @@ async def _fetch_limited(session, stmt: Select, limit: int) -> tuple[list, int]:
     return rows[:limit], max(total - limit, 1)
 
 
+def _uri(ctx: JobContext, ref: str | None) -> str | None:
+    """The URI behind a short id from an earlier tool result (None stays None).
+
+    Raises ValueError for an id this job never issued; the middleware returns
+    that to the LLM as an error result.
+    """
+    if ref is None:
+        return None
+    uri = ctx.refs.resolve(ref)
+    if uri is None:
+        raise ValueError(f"unknown id {ref}. Use ids from earlier tool results.")
+    return uri
+
+
 async def _existing_tracks(session, uris: list[str]) -> set[str]:
     """The subset of `uris` that are tracks in the catalog."""
     if not uris:
@@ -301,31 +378,11 @@ async def _resolve_seed(
 ) -> tuple[str | None, str]:
     """Find the track the user means by title (and artist).
 
-    Returns (uri or None, note). Exact title matches rank first, then the shortest
-    title. "Lately by Mike Sherm" in title is split into title and artist. If title
-    plus artist finds nothing, title alone is tried. The note names the chosen
-    track and lists other candidates with their uris.
+    Returns (uri or None, note). Ranking is database.similarity.seed_candidates.
+    The note names the chosen track and lists other candidates with their uris
+    (shown to the LLM as ids).
     """
-    title = title.strip()
-    if not artist and " by " in title.lower():
-        cut = title.lower().rindex(" by ")
-        title, artist = title[:cut].strip(), title[cut + 4 :].strip()
-
-    async def candidates(artist_filter: str | None) -> list[str]:
-        stmt = select(MusiqlRepository.uri).where(_like(MusiqlRepository.title, title))
-        if artist_filter:
-            stmt = stmt.where(_track_artist_matches(artist_filter))
-        stmt = stmt.order_by(
-            (func.lower(MusiqlRepository.title) == title.lower()).desc(),
-            func.length(MusiqlRepository.title),
-            MusiqlRepository.created.desc(),
-            MusiqlRepository.uri,
-        ).limit(4)
-        return list((await session.execute(stmt)).scalars())
-
-    uris = await candidates(artist) if title else []
-    if not uris and artist and title:
-        uris = await candidates(None)
+    uris = await seed_candidates(session, title, artist)
     if not uris:
         return None, ""
     tracks = await _hydrate(session, uris)
@@ -432,7 +489,8 @@ def _record(ctx: JobContext, entry: dict) -> None:
 
 class ToolTraceMiddleware(AgentMiddleware):
     """Wraps every tool call: turns exceptions into error results for the LLM,
-    records a trace entry, emits `progress`, and collects seen URIs."""
+    replaces catalog URIs in the result with short ids, records a trace entry and
+    emits `progress`."""
 
     def __init__(self, ctx: JobContext) -> None:
         super().__init__()
@@ -459,13 +517,14 @@ class ToolTraceMiddleware(AgentMiddleware):
         result = msg.content if isinstance(msg, ToolMessage) else ""
         if not isinstance(result, str):
             result = str(result)
+        result = uris_to_ids(result, ctx.refs)
+        if isinstance(msg, ToolMessage) and result != msg.content:
+            msg = msg.model_copy(update={"content": result})
         if error is None and (
             getattr(msg, "status", None) == "error" or result.startswith("error:")
         ):
             # status="error" here means ToolNode rejected the arguments.
             error = result.removeprefix("error:").strip()
-        if error is None:
-            ctx.seen_uris.update(extract_uris(result))
 
         _record(
             ctx,
@@ -497,8 +556,20 @@ def _error_message(call: dict, content: str) -> ToolMessage:
 
 
 def build_tools(ctx: JobContext) -> list[BaseTool]:
+    """The agent's tools for one job. With ctx.scope == "history" every
+    track-returning tool only returns tracks the user has played, artists and
+    albums are limited to ones with a played track, and the history tools are
+    added. Without it the agent has no access to listening history.
+
+    The two scopes get different tool lists, so switching between them costs one
+    uncached prompt prefix in llama.cpp (docs/nl-search-latency.md)."""
     row_limit = get_settings().nl_search_tool_row_limit
     user_id = ctx.user_id
+    history = ctx.scope == "history"
+
+    def scoped(stmt: Select) -> Select:
+        """Limit a track-URI query to played tracks in the history scope."""
+        return stmt.where(_played(user_id)) if history else stmt
 
     @tool
     async def search_tracks(
@@ -516,7 +587,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         """Search all tracks by title, artist, album, release year, length or
         uploader. With no filters it returns the newest tracks."""
         filters = locals()
-        stmt = _apply_track_filters(_track_uri_stmt(), filters)
+        stmt = scoped(_apply_track_filters(_track_uri_stmt(), filters))
         library = _library_condition(user_id, in_my_library)
         if library is not None:
             stmt = stmt.where(library)
@@ -530,6 +601,9 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
 
     @tool
     async def search_by_tags(
+        # First on purpose: llama.cpp's grammar emits arguments in schema order, so
+        # a `require` listed last left no way to add labels once the model wrote it.
+        require: Require = None,
         style: Style = None,
         era: Era = None,
         vocals: Vocals = None,
@@ -548,30 +622,60 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         limit: Limit = None,
     ) -> str:
         """Find tracks by how they sound (style, mood, energy, instruments, …) or
-        what their lyrics are about (themes, sentiment, lyric_style). Labels in one
-        category are alternatives; different categories must all match. Most
-        strongly matching first. Can be narrowed by artist, release year or my
-        library."""
+        what their lyrics are about (themes, sentiment, lyric_style). Give only the
+        categories the user's words imply, usually 1 to 3; leave the rest out.
+        Labels in one category are alternatives. Put the categories the request
+        cannot do without in require; the others rank the results (best matches
+        first). Can be narrowed by artist, release year or my library."""
         filters = locals()
         if not any(filters.get(c) for c in ALL_CATEGORIES):
+            if require:
+                # Seen in practice: require=[style] with no style labels.
+                cat = require[0]
+                examples = ", ".join(
+                    repr(x) for x in {**SOUND_CATEGORIES, **LYRIC_CATEGORIES}[cat][:3]
+                )
+                raise ValueError(
+                    f"require only says which categories must match; also give "
+                    f"their labels, e.g. {cat}=[{examples}] together with "
+                    f"require=[{cat!r}]"
+                )
             raise ValueError(
                 "give at least one tag; use search_tracks for other filters"
             )
-        stmt = _apply_track_filters(_track_uri_stmt(), filters).where(
-            *_tag_conditions(filters)
+        conditions, match_count = _tag_query(filters, require)
+        stmt = scoped(
+            _apply_track_filters(_track_uri_stmt(), filters).where(*conditions)
         )
         library = _library_condition(user_id, in_my_library)
         if library is not None:
             stmt = stmt.where(library)
+        order = [match_count.desc()] if match_count is not None else []
         rank = _tag_rank(filters)
-        if rank is not None:
-            stmt = stmt.order_by(rank.desc(), MusiqlRepository.uri)
-        else:
-            stmt = stmt.order_by(MusiqlRepository.created.desc(), MusiqlRepository.uri)
+        order += (
+            [rank.desc()] if rank is not None else [MusiqlRepository.created.desc()]
+        )
+        stmt = stmt.order_by(*order, MusiqlRepository.uri)
         async with ctx.session_maker() as session:
             rows, more = await _fetch_limited(session, stmt, _cap(limit, row_limit))
             if not rows:
-                return NO_TRACKS
+                return _no_tag_matches(
+                    [
+                        c
+                        for c in ALL_CATEGORIES
+                        if filters.get(c) and c in (require or [])
+                    ],
+                    [
+                        name
+                        for name in (
+                            "artist",
+                            "released_after",
+                            "released_before",
+                            "in_my_library",
+                        )
+                        if filters.get(name) is not None
+                    ],
+                )
             uris = [r[0] for r in rows]
             hydrated = await _hydrate(session, uris)
             matched = await _matched_tags(session, uris, filters)
@@ -587,11 +691,11 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
     async def search_similar(
         seed_title: SeedTitle = None,
         seed_artist: SeedArtist = None,
-        seed_uris: Annotated[
-            list[TrackUri] | None,
+        seed_ids: Annotated[
+            list[TrackId] | None,
             Field(
-                description="Instead of seed_title: 1 to 5 track uris from earlier "
-                "results, e.g. from get_last_played"
+                description="Instead of seed_title: 1 to 5 track ids (t1, t2, …) from "
+                "earlier results"
             ),
         ] = None,
         style: Style = None,
@@ -607,14 +711,13 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         """Find tracks that SOUND like a song, by audio similarity. Use for
         "sounds like X" / "similar to X": pass X as seed_title (and seed_artist).
         Only add the tag, year or library filters when the user asks for them,
-        e.g. "like X but more energetic". For "what I usually play after X" use
-        sample_from_my_model instead."""
+        e.g. "like X but more energetic"."""
         filters = locals()
-        seeds = list(dict.fromkeys(with_kind(u, "record") for u in seed_uris or []))
+        seeds = list(dict.fromkeys(_uri(ctx, r) for r in seed_ids or []))
         if not seeds and not seed_title:
-            raise ValueError("give seed_title (or seed_uris)")
+            raise ValueError("give seed_title (or seed_ids)")
         if len(seeds) > MAX_SEEDS:
-            raise ValueError(f"give at most {MAX_SEEDS} seed_uris")
+            raise ValueError(f"give at most {MAX_SEEDS} seed_ids")
         where = []
         if any(filters.get(c) for c in ALL_CATEGORIES):
             where += _tag_conditions(filters)
@@ -625,6 +728,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         library = _library_condition(user_id, in_my_library)
         if library is not None:
             where.append(library)
+        if history:
+            where.append(_played(user_id))
         async with ctx.session_maker() as session:
             seed_note = ""
             if not seeds:
@@ -646,13 +751,29 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 notes.append(f"{len(known) - len(embedded)} seed(s) not tagged yet")
             note = f"note: {', '.join(notes)}, ignored\n" if notes else ""
             note = seed_note + note
-            rows = await similar_tracks(
-                session, found, limit=_cap(limit, row_limit), where=where
-            )
+            cap = _cap(limit, row_limit)
+            # Oversample: copies of the seed song and repeated copies of one song
+            # (same recording under another uri) are dropped below.
+            rows = await similar_tracks(session, found, limit=cap + 10, where=where)
             if not rows:
                 return note + NO_TRACKS
-            hydrated = await _hydrate(session, [u for u, _ in rows])
-        rows = [(u, d) for u, d in rows if u in hydrated]
+            hydrated = await _hydrate(session, [u for u, _ in rows] + found)
+        taken = {
+            song_key(hydrated[u]["title"], hydrated[u]["artists"])
+            for u in found
+            if u in hydrated
+        }
+        unique = []
+        for u, d in rows:
+            if u not in hydrated:
+                continue
+            key = song_key(hydrated[u]["title"], hydrated[u]["artists"])
+            if key not in taken:
+                taken.add(key)
+                unique.append((u, d))
+        rows = unique[:cap]
+        if not rows:
+            return note + NO_TRACKS
         return note + format_tracks(
             [hydrated[u] for u, _ in rows],
             extra_columns=["distance"],
@@ -661,7 +782,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
 
     @tool
     async def search_artists(name: Annotated[str, "Part of the artist name"]) -> str:
-        """Find artists by name and get their uri and number of tracks."""
+        """Find artists by name and get their id and number of tracks."""
         track_count = func.count(RecordArtistAssociation.record_uri)
         stmt = (
             select(Artists.uri, Artists.artist_name, track_count)
@@ -674,10 +795,13 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             .group_by(Artists.uri, Artists.artist_name)
             .order_by(track_count.desc(), Artists.artist_name)
         )
+        if history:
+            # Only artists with a played track; track_count counts those.
+            stmt = stmt.where(_played(user_id, RecordArtistAssociation.record_uri))
         async with ctx.session_maker() as session:
             rows, more = await _fetch_limited(session, stmt, row_limit)
         return format_rows(
-            ["uri", "name", "track_count"],
+            ["id", "name", "track_count"],
             [list(r) for r in rows],
             more=more,
             empty="no artists found",
@@ -690,7 +814,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         released_after: ReleasedAfter = None,
         released_before: ReleasedBefore = None,
     ) -> str:
-        """Find albums by name, artist or release year and get their uri."""
+        """Find albums by name, artist or release year and get their id."""
         stmt = select(
             Albums.uri, Albums.album_name, Albums.release_date, Albums.total_tracks
         )
@@ -699,12 +823,14 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         if artist:
             stmt = stmt.where(_album_artist_matches(artist))
         stmt = _year_filters(stmt, released_after, released_before)
+        if history:
+            stmt = stmt.where(_album_played(user_id))
         stmt = stmt.order_by(Albums.release_date.desc(), Albums.uri)
         async with ctx.session_maker() as session:
             rows, more = await _fetch_limited(session, stmt, row_limit)
             artists = await _album_artists(session, [r.uri for r in rows])
         return format_rows(
-            ["uri", "name", "artists", "year", "total_tracks"],
+            ["id", "name", "artists", "year", "total_tracks"],
             [
                 [
                     r.uri,
@@ -721,26 +847,28 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
 
     @tool
     async def get_album_tracks(
-        album_uri: Annotated[
+        album_id: Annotated[
             str | None,
             Field(
-                description="Album uri from search_albums", pattern=ALBUM_URI_PATTERN
+                description="Album id (al1, …) from search_albums",
+                pattern=ALBUM_ID_PATTERN,
             ),
         ] = None,
-        after_track_uri: Annotated[
+        after_track_id: Annotated[
             str | None,
             Field(
-                description="A track uri: use its album and list only the tracks after it",
-                pattern=TRACK_URI_PATTERN,
+                description="A track id (t1, …): use its album and list only the "
+                "tracks after it",
+                pattern=TRACK_ID_PATTERN,
             ),
         ] = None,
     ) -> str:
-        """List the tracks on one album, in album order. Pass after_track_uri to
+        """List the tracks on one album, in album order. Pass after_track_id to
         get the rest of the album after that track."""
-        if not album_uri and not after_track_uri:
-            raise ValueError("give album_uri or after_track_uri")
-        album_uri = with_kind(album_uri, "album")
-        after_track_uri = with_kind(after_track_uri, "record")
+        if not album_id and not after_track_id:
+            raise ValueError("give album_id or after_track_id")
+        album_uri = _uri(ctx, album_id)
+        after_track_uri = _uri(ctx, after_track_id)
         async with ctx.session_maker() as session:
             after = None
             if after_track_uri:
@@ -758,23 +886,10 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 await session.execute(select(Albums).where(Albums.uri == album_uri))
             ).scalar_one_or_none()
             if album is None:
-                is_track = (
-                    await session.execute(
-                        select(MusiqlRepository.uri).where(
-                            MusiqlRepository.uri
-                            == "record:" + album_uri.split(":", 1)[-1]
-                        )
-                    )
-                ).scalar_one_or_none()
-                if is_track is not None:
-                    return (
-                        "error: that is a track uri, not an album uri. Pass it as "
-                        "after_track_uri to get the rest of its album."
-                    )
                 return "error: album not found"
             artists = await _album_artists(session, [album_uri])
             head = format_rows(
-                ["album_uri", "name", "artists", "year", "total_tracks"],
+                ["album_id", "name", "artists", "year", "total_tracks"],
                 [
                     [
                         album.uri,
@@ -786,7 +901,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 ],
             )
             stmt = (
-                _track_uri_stmt()
+                scoped(_track_uri_stmt())
                 .where(MusiqlRepository.album_uri == album_uri)
                 .order_by(MusiqlRepository.created.asc(), MusiqlRepository.uri)
             )
@@ -801,15 +916,16 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
 
     @tool
     async def get_artist_tracks(
-        artist_uri: Annotated[
+        artist_id: Annotated[
             str,
             Field(
-                description="Artist uri from search_artists", pattern=ARTIST_URI_PATTERN
+                description="Artist id (ar1, …) from search_artists",
+                pattern=ARTIST_ID_PATTERN,
             ),
         ],
     ) -> str:
         """List the tracks by one artist."""
-        artist_uri = with_kind(artist_uri, "artist")
+        artist_uri = _uri(ctx, artist_id)
         async with ctx.session_maker() as session:
             artist = (
                 await session.execute(select(Artists).where(Artists.uri == artist_uri))
@@ -817,7 +933,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             if artist is None:
                 return "error: artist not found"
             head = format_rows(
-                ["artist_uri", "name"], [[artist.uri, artist.artist_name]]
+                ["artist_id", "name"], [[artist.uri, artist.artist_name]]
             )
             credited = (
                 select(RecordArtistAssociation.record_uri)
@@ -828,7 +944,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 .exists()
             )
             stmt = (
-                _track_uri_stmt()
+                scoped(_track_uri_stmt())
                 .where(credited)
                 .order_by(
                     Albums.release_date.desc(),
@@ -847,7 +963,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         days = 30 if days is None else max(1, int(days))
         cutoff = datetime.now(timezone.utc) - timedelta(days=days)
         stmt = (
-            _track_uri_stmt()
+            scoped(_track_uri_stmt())
             .where(MusiqlRepository.created >= cutoff)
             .order_by(MusiqlRepository.created.desc(), MusiqlRepository.uri)
         )
@@ -870,7 +986,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         length or uploader."""
         filters = locals()
         stmt = (
-            _apply_track_filters(_track_uri_stmt(), filters)
+            scoped(_apply_track_filters(_track_uri_stmt(), filters))
             .join(UserLirbary, UserLirbary.record_id == MusiqlRepository.uri)
             .where(UserLirbary.user_id == user_id)
             .order_by(MusiqlRepository.created.desc(), MusiqlRepository.uri)
@@ -977,70 +1093,6 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         )
 
     @tool
-    async def sample_from_my_model(
-        seed_title: SeedTitle = None,
-        seed_artist: SeedArtist = None,
-        seed_uri: Annotated[
-            str | None,
-            Field(
-                description="Instead of seed_title: a track uri from an earlier result",
-                pattern=TRACK_URI_PATTERN,
-            ),
-        ] = None,
-        n: Annotated[int | None, "How many tracks, at most 10"] = 10,
-    ) -> str:
-        """Get tracks I usually play after a song, from my listening habits: pass
-        the song as seed_title (and seed_artist). For tracks that sound alike use
-        search_similar."""
-        if not seed_uri and not seed_title:
-            raise ValueError("give seed_title (or seed_uri)")
-        seed_uri = with_kind(seed_uri, "record") if seed_uri else None
-        n = _cap(n, min(MAX_SAMPLE, row_limit), default=MAX_SAMPLE)
-        seed_note = ""
-        async with ctx.session_maker() as session:
-            if seed_uri is None:
-                seed_uri, seed_note = await _resolve_seed(
-                    session, seed_title, seed_artist
-                )
-                if seed_uri is None:
-                    return NO_SEED_MATCH
-            elif not await _existing_tracks(session, [seed_uri]):
-                return UNKNOWN_SEED
-            model_uri = (
-                (
-                    await session.execute(
-                        select(Models.uri).where(Models.user_id == user_id)
-                    )
-                )
-                .scalars()
-                .first()
-            )
-        if model_uri is None:
-            return "error: no_model"
-
-        # Imported lazily: it pulls in boto3/S3 and is only needed here.
-        from musiql_api.models_api import get_recommendation_api
-
-        api = await asyncio.to_thread(get_recommendation_api, model_uri)
-        note = seed_note
-        start = seed_uri
-        if seed_uri not in api.model:
-            note += (
-                "note: seed track is not in your model, sampled from a random start\n"
-            )
-            start = None
-        # preempt is a random walk; oversample so dedupe still yields ~n tracks.
-        samples = await asyncio.to_thread(api.preempt, start, n * 3)
-        unique = [u for u in dict.fromkeys(samples) if u != seed_uri]
-
-        async with ctx.session_maker() as session:
-            hydrated = await _hydrate(session, unique)
-        tracks = [hydrated[u] for u in unique if u in hydrated][:n]
-        if not tracks:
-            return note + NO_TRACKS
-        return note + format_tracks(tracks)
-
-    @tool
     async def get_my_past_searches(
         since: Annotated[
             str | None, "ISO date or relative like 7d; default 30d"
@@ -1086,7 +1138,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             blocks.append(f"(+{more} more searches)")
         return "\n\n".join(blocks)
 
-    return [
+    common = [
         search_tracks,
         search_by_tags,
         search_similar,
@@ -1096,8 +1148,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         get_artist_tracks,
         get_recently_added,
         get_my_library,
-        get_my_history,
-        get_last_played,
-        sample_from_my_model,
-        get_my_past_searches,
     ]
+    if history:
+        # Past searches are left out: their tracks aren't limited to history.
+        return [*common, get_my_history, get_last_played]
+    return [*common, get_my_past_searches]

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from loguru import logger
 from pydantic import BaseModel
-from sqlalchemy import Select, delete, or_, update
+from sqlalchemy import Select, delete, func, or_, update
 from sqlalchemy.future import select
 from sqlalchemy.orm import sessionmaker
 
@@ -28,6 +28,7 @@ from nl_search.routing import looks_like_nl
 from settings import Settings, get_settings
 from utility import timer_log
 
+from .like_api import LIKE_COMMAND, like_from_text
 from .models_api import GraphAMP, get_recommendation_api
 
 musiql_api_router = APIRouter()
@@ -154,8 +155,26 @@ async def get_track(
 
 class QueryLang(str, Enum):
     library = "library"
-    play = "play"
+    history = "history"
     album = "album"
+    # Prefixes, handled in advanced_search_songs: run the rest as a search, then
+    # the client plays the results (play) or puts them next in the queue (queue).
+    play = "play"
+    queue = "queue"
+
+
+PREFIX_COMMANDS = {"/" + c.value: c.value for c in (QueryLang.play, QueryLang.queue)}
+# "/find <search>": the exact search only, never the LLM. The response has
+# `find` set so that on no match the client falls back to Spotify instead.
+FIND_COMMAND = "/find"
+# "/library [<search>]": the user's library, or the matches in it.
+LIBRARY_COMMAND = "/" + QueryLang.library.value
+# "/history [<search>]": tracks the user has played (any play counts), or the
+# matches among them. Unlike /library, a natural-language or unmatched search
+# goes to the LLM, scoped to the same tracks (nl_scope "history").
+HISTORY_COMMAND = "/" + QueryLang.history.value
+# Search commands choose how results are found; an action may precede one.
+SEARCH_COMMANDS = {LIKE_COMMAND, FIND_COMMAND, LIBRARY_COMMAND, HISTORY_COMMAND}
 
 
 def parse_search_query(search_term: str, user_id) -> Select | None:
@@ -166,10 +185,6 @@ def parse_search_query(search_term: str, user_id) -> Select | None:
         command = None
     print(command)
     stmt = None
-
-    match command:
-        case QueryLang.play:
-            search_term = " ".join(words[1:])
 
     match command:
         case QueryLang.library:
@@ -187,6 +202,52 @@ def parse_search_query(search_term: str, user_id) -> Select | None:
                 .outerjoin(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
                 .order_by(MusiqlRepository.created.desc())
             ).where(UserLirbary.user_id == user_id)
+            # "/library <text>" searches within the library, matching the same
+            # columns as the standard search; "/library" alone lists all of it.
+            text = search_term[len(words[0]) :].strip()
+            if text:
+                stmt = stmt.where(
+                    or_(
+                        MusiqlRepository.title.ilike(f"%{text}%"),
+                        MusiqlRepository.added_by.ilike(f"%{text}%"),
+                        Albums.album_name.ilike(f"%{text}%"),
+                        Artists.artist_name.ilike(f"%{text}%"),
+                    )
+                )
+
+        case QueryLang.history:
+            # One row per played track (and artist), most recently played first.
+            played = (
+                select(
+                    MusiqlHistory.uri,
+                    func.max(MusiqlHistory.listened_at).label("last_played"),
+                )
+                .where(MusiqlHistory.user_id == user_id)
+                .group_by(MusiqlHistory.uri)
+                .subquery("played")
+            )
+            stmt = (
+                select(MusiqlRepository, Artists, Albums)
+                .select_from(played)
+                .join(MusiqlRepository, MusiqlRepository.uri == played.c.uri)
+                .outerjoin(Albums, MusiqlRepository.album_uri == Albums.uri)
+                .outerjoin(
+                    RecordArtistAssociation,
+                    MusiqlRepository.uri == RecordArtistAssociation.record_uri,
+                )
+                .outerjoin(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
+                .order_by(played.c.last_played.desc(), MusiqlRepository.uri)
+            )
+            text = search_term[len(words[0]) :].strip()
+            if text:
+                stmt = stmt.where(
+                    or_(
+                        MusiqlRepository.title.ilike(f"%{text}%"),
+                        MusiqlRepository.added_by.ilike(f"%{text}%"),
+                        Albums.album_name.ilike(f"%{text}%"),
+                        Artists.artist_name.ilike(f"%{text}%"),
+                    )
+                )
 
         case _:  # standard repo search
             stmt = (
@@ -228,13 +289,52 @@ def _log_routing(
 
 
 def _nl_fallback_response(query: str, user_id: str, nl_reason: str) -> dict:
+    """Tell the client to send `nl_query` to /search/nl with trigger `nl_reason`."""
     _log_routing(query, user_id, "nl", nl_reason, 0)
     return {
         "results": [],
         "num_results": 0,
         "nl_fallback": True,
         "nl_reason": nl_reason,
+        "nl_query": query,
     }
+
+
+async def _like_search(
+    text: str,
+    action: str | None,
+    user_id: str,
+    session_maker: sessionmaker,
+    settings: Settings,
+    payload: AdvancedSearchPayload,
+) -> dict:
+    """`/like <text>`. A title or artist resolves to one seed (like_api.py).
+    Natural language, or text that matches nothing, goes to the LLM like any
+    search; `then_like` tells the client to post the tracks it picks to
+    POST /like as seeds, whose embeddings are averaged."""
+    nl_shape = bool(
+        text
+        and settings.nl_search_enabled
+        and looks_like_nl(text, settings.nl_route_min_words, settings.nl_route_prefixes)
+    )
+    if not nl_shape:
+        response = await like_from_text(
+            session_maker, text, user_id, settings.like_limit
+        )
+        if response["like"]["seeds"] or not text or not settings.nl_search_enabled:
+            response["action"] = action
+            _log_routing(
+                payload.search_term, user_id, "like", None, response["num_results"]
+            )
+            return response
+    # List mode (the trigger is the reason, not the action): the LLM picks
+    # seeds; the action applies to their neighbours.
+    response = _nl_fallback_response(
+        text, user_id, "query_shape" if nl_shape else "no_match"
+    )
+    response["action"] = action
+    response["then_like"] = True
+    return response
 
 
 @musiql_api_router.post("/search/advanced", response_model=None)
@@ -244,20 +344,106 @@ async def advanced_search_songs(
     user_id: str = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
-    query = payload.search_term
-    is_command = query.startswith("/")
+    # A query is [action] [search command] <text> (docs/nl-search.md, Modes).
+    # Actions (/play, /queue) say what the client does with the results: play
+    # them, or put them next in the queue. Search commands (/like, /find) say
+    # how the results are found. Other slash commands stand alone.
+    query = payload.search_term.strip()
+    command_word, _, rest = query.partition(" ")
+    action = PREFIX_COMMANDS.get(command_word.lower())
+    if action:
+        query = rest.strip()
+        if not query:
+            _log_routing(payload.search_term, user_id, "command", None, 0)
+            return {
+                "results": [],
+                "num_results": 0,
+                "nl_fallback": False,
+                "action": action,
+            }
+        # After an action comes a search or a search command, never another
+        # command: "/play /library" would play the whole library.
+        if (
+            query.startswith("/")
+            and query.split(" ", 1)[0].lower() not in SEARCH_COMMANDS
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{command_word.lower()} takes a search, not another command",
+            )
+
+    search_word, _, search_rest = query.partition(" ")
+    search_command = (
+        search_word.lower() if search_word.lower() in SEARCH_COMMANDS else None
+    )
+    if search_command:
+        query = search_rest.strip()
+        if query.startswith("/"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{search_command} takes a search, not another command",
+            )
+
+    if search_command == LIBRARY_COMMAND:
+        # An action needs a search: "/play /library" would play all of it.
+        if action and not query:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"/{action} /library needs a search, e.g. /{action} /library thriller",
+            )
+        # The library search runs as the /library command (parse_search_query).
+        query = f"{LIBRARY_COMMAND} {query}".strip()
+
+    history = search_command == HISTORY_COMMAND
+    if history and action and not query:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"/{action} /history needs a search, e.g. /{action} /history radiohead",
+        )
+
+    if search_command == LIKE_COMMAND:
+        return await _like_search(
+            query, action, user_id, session_maker, settings, payload
+        )
+
+    find = search_command == FIND_COMMAND
+    if find and not query:
+        _log_routing(payload.search_term, user_id, "find", None, 0)
+        return {
+            "results": [],
+            "num_results": 0,
+            "nl_fallback": False,
+            "action": action,
+            "find": True,
+            "find_query": "",
+        }
+    nl_enabled = settings.nl_search_enabled and not find
+
+    # "/history" alone lists the whole history, like "/library" alone.
+    is_command = query.startswith("/") or (history and not query)
     route = "command" if is_command else "exact"
+
+    def nl_fallback(nl_reason: str) -> dict:
+        # After /play or /queue the LLM must pick songs in play order, so the
+        # trigger is the action, whatever sent the query to it.
+        response = _nl_fallback_response(query, user_id, action or nl_reason)
+        response["action"] = action
+        # The client sends this to /search/nl as `scope`.
+        response["nl_scope"] = "history" if history else "all"
+        return response
 
     if (
         not is_command
-        and settings.nl_search_enabled
+        and nl_enabled
         and looks_like_nl(
             query, settings.nl_route_min_words, settings.nl_route_prefixes
         )
     ):
-        return _nl_fallback_response(query, user_id, "query_shape")
+        return nl_fallback("query_shape")
 
-    stmt, command = parse_search_query(query, user_id)
+    stmt, command = parse_search_query(
+        f"{HISTORY_COMMAND} {query}".strip() if history else query, user_id
+    )
     if stmt is None:
         raise ValueError("search query parser failed to generate a statement")
 
@@ -275,8 +461,8 @@ async def advanced_search_songs(
                 status_code=status.HTTP_404_NOT_FOUND, detail="no records found"
             )
 
-        if not records and not is_command and settings.nl_search_enabled:
-            return _nl_fallback_response(query, user_id, "no_match")
+        if not records and not is_command and nl_enabled:
+            return nl_fallback("no_match")
 
         if command != QueryLang.library:
             identity_stmt = (
@@ -294,10 +480,10 @@ async def advanced_search_songs(
                 .where(
                     UserLirbary.user_id == user_id,
                     or_(
-                        MusiqlRepository.title.ilike(f"%{payload.search_term}%"),
-                        MusiqlRepository.added_by.ilike(f"%{payload.search_term}%"),
-                        Albums.album_name.ilike(f"%{payload.search_term}%"),
-                        Artists.artist_name.ilike(f"%{payload.search_term}%"),
+                        MusiqlRepository.title.ilike(f"%{query}%"),
+                        MusiqlRepository.added_by.ilike(f"%{query}%"),
+                        Albums.album_name.ilike(f"%{query}%"),
+                        Artists.artist_name.ilike(f"%{query}%"),
                     ),
                 )
                 .order_by(MusiqlRepository.created.desc())
@@ -350,20 +536,21 @@ async def advanced_search_songs(
 
     response["num_results"] = len(response["results"])
     response["nl_fallback"] = False
-    _log_routing(query, user_id, route, None, response["num_results"])
+    response["action"] = action
+    response["find"] = find
+    response["find_query"] = query if find else None
+    _log_routing(
+        payload.search_term,
+        user_id,
+        "find" if find else route,
+        None,
+        response["num_results"],
+    )
     if len(records) == 1:
         if payload.history_id > 0:
             await update_duration(
                 payload.history_id, payload.duration_played, session_maker=session_maker
             )
-
-    if command == QueryLang.play:
-        return await serve_record(
-            record_uris[0],
-            session_maker=session_maker,
-            user_id=user_id,
-            s3_service=get_S3(),
-        )
 
     return response
 

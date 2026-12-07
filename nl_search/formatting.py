@@ -1,4 +1,4 @@
-"""Pure helpers for NL search tools: pipe-line formatting, URI extraction, time parsing."""
+"""Pure helpers for NL search tools: pipe-line formatting, short ids, time parsing."""
 
 import re
 from datetime import datetime, timedelta, timezone
@@ -6,28 +6,36 @@ from datetime import datetime, timedelta, timezone
 # Catalog URIs are "<kind>:" + utility.make_uri() (urlsafe base64 of 16 bytes,
 # padding stripped), e.g. record:V5DSB6DmY61iANlkitsE6Q.
 _ID = r"[A-Za-z0-9_-]{22}"
-URI_RE = re.compile(rf"^(?:record|album|artist):{_ID}$")
-TRACK_URI_RE = re.compile(rf"^record:{_ID}$")
-_BARE_ID_RE = re.compile(rf"^{_ID}$")
-
-# JSON-schema patterns for URI tool arguments. llama.cpp compiles them into the
-# tool-call grammar, so the model can only write well-formed URIs of the right kind
-# (no "spotify:track:…" inventions, no runaway strings).
-TRACK_URI_PATTERN = rf"^record:{_ID}$"
-ALBUM_URI_PATTERN = rf"^album:{_ID}$"
-ARTIST_URI_PATTERN = rf"^artist:{_ID}$"
 
 
-def with_kind(uri, kind: str):
-    """Restore a dropped "<kind>:" prefix (small models often strip it)."""
-    if isinstance(uri, str):
-        uri = uri.strip()
-        if _BARE_ID_RE.fullmatch(uri):
-            return f"{kind}:{uri}"
-    return uri
+def song_key(title: str | None, artists) -> tuple[str, tuple[str, ...]]:
+    """Identity of a song regardless of uri: the catalog can hold the same recording
+    under several uris (e.g. scraped twice). Case and whitespace are ignored."""
+
+    def norm(text) -> str:
+        return " ".join(str(text or "").lower().split())
+
+    return norm(title), tuple(sorted({norm(a) for a in artists or []}))
 
 
-TRACK_HEADER = ["uri", "title", "artists", "album", "year", "duration_s"]
+# Short per-job ids the LLM sees instead of URIs (docs/nl-search-latency.md §3).
+# The patterns go into the tool-call grammar, so the model can only write ids of
+# the right kind.
+_N = r"[1-9][0-9]{0,3}"
+TRACK_ID_PATTERN = rf"^t{_N}$"
+ALBUM_ID_PATTERN = rf"^al{_N}$"
+ARTIST_ID_PATTERN = rf"^ar{_N}$"
+ID_RE = re.compile(rf"^(?:t|al|ar){_N}$")
+TRACK_ID_RE = re.compile(TRACK_ID_PATTERN)
+_URI_ANYWHERE_RE = re.compile(rf"\b(?:record|album|artist):{_ID}(?![A-Za-z0-9_-])")
+
+
+def uris_to_ids(text: str, refs) -> str:
+    """Replace every catalog URI in `text` with its short id (issuing new ids)."""
+    return _URI_ANYWHERE_RE.sub(lambda m: refs.ref(m.group(0)), text)
+
+
+TRACK_HEADER = ["id", "title", "artists", "album", "year", "duration_s"]
 
 _RELATIVE_RE = re.compile(r"^\s*(\d+)\s*([mhdw])\s*$", re.IGNORECASE)
 _RELATIVE_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
@@ -110,20 +118,20 @@ def format_rows(
     return "\n".join(lines)
 
 
-def extract_uris(text: str) -> set[str]:
-    """URIs in the first column of every line of a tool result."""
-    found = set()
+def extract_ids(text: str) -> list[str]:
+    """Short ids in the first column of every line of a tool result, in order."""
+    found = []
     for raw in text.splitlines():
         first = raw.split("|", 1)[0].strip()
-        if URI_RE.match(first):
-            found.add(first)
+        if ID_RE.match(first) and first not in found:
+            found.append(first)
     return found
 
 
 def count_rows(text: str) -> int:
-    """Number of data rows (lines whose first column is a URI)."""
+    """Number of data rows (lines whose first column is a short id)."""
     return sum(
-        1 for raw in text.splitlines() if URI_RE.match(raw.split("|", 1)[0].strip())
+        1 for raw in text.splitlines() if ID_RE.match(raw.split("|", 1)[0].strip())
     )
 
 

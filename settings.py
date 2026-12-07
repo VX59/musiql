@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     tagger_poll_seconds: int = 30
 
     nl_search_enabled: bool = True
-    nl_route_min_words: int = 5
+    nl_route_min_words: int = 4
     nl_route_prefixes: list[str] = [
         "play",
         "queue",
@@ -48,6 +48,7 @@ class Settings(BaseSettings):
         "anything",
     ]
     exact_search_limit: int = 100
+    like_limit: int = 25
     nl_search_concurrency: int = 1
     nl_search_max_steps: int = 10
     nl_search_timeout_s: float = 150

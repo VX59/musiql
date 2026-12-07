@@ -110,6 +110,8 @@ def save_playlist(code_holder, playlist_id, job_uri):
     url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
     headers = {"Authorization": f"Bearer {code_holder['access_token']}"}
 
+    first_page = True
+
     while url:
 
         @retry(code_holder, label="get playlist metadata chunk")
@@ -122,18 +124,31 @@ def save_playlist(code_holder, playlist_id, job_uri):
         if "error" in data:
             raise HTTPException(status_code=response.status_code, detail=data["error"])
 
-        if not all_items:
-            next = data["items"]["next"]
-            items = data["items"]["items"]
+        if first_page:
+            # The playlist object nests the first page of entries under "items"
+            # (formerly "tracks"). Spotify omits it entirely for playlists the
+            # authenticated user doesn't own or collaborate on.
+            page = data.get("items") or data.get("tracks")
+            if page is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Spotify returned no items for playlist {playlist_id}; "
+                        "it is likely not owned by or shared with the linked "
+                        "Spotify account"
+                    ),
+                )
+            first_page = False
         else:
-            next = data["next"]
-            items = data["items"]
+            page = data
 
-        all_items.extend(items)
-        url = next
+        all_items.extend(page.get("items") or [])
+        url = page.get("next")
 
     items_obj: list[spotify_item] = [
-        spotify_item.create_from_dict(entry["item"]) for entry in all_items
+        spotify_item.create_from_dict(track)
+        for entry in all_items
+        if (track := entry.get("item") or entry.get("track")) is not None
     ]
 
     s3_key = f"add_music_jobs/{job_uri}.dump"

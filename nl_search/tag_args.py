@@ -4,11 +4,15 @@ Each tag category becomes one tool argument typed as `list[Literal[...]] | None`
 JSON schema the LLM sees is an enum array and llama.cpp's grammar keeps the model from
 sending a label that doesn't exist. When `tagging/labels.py` changes, these follow.
 
-Labels within a category are OR'd; different categories are AND'd (see the tools).
+Labels within a category are OR'd; how categories combine is up to each tool
+(search_by_tags: `require`). List lengths are capped (`maxItems`, enforced by the
+llama.cpp grammar) because the 4B model otherwise fills every slot it is offered.
 `tagging.labels` is plain Python, so importing this module pulls in no torch.
 """
 
 from typing import Annotated, Literal
+
+from pydantic import Field
 
 from tagging.labels import (
     LYRIC_LABELS,
@@ -28,12 +32,15 @@ LYRIC_CATEGORIES: dict[str, list[str]] = {
 # Every category, sound first, in a fixed order.
 ALL_CATEGORIES: list[str] = [*SOUND_CATEGORIES, *LYRIC_CATEGORIES]
 
-_ALTERNATIVES = "; any of them may match"
+_ALTERNATIVES = "; any of them may match. Only if the request implies it"
+MAX_LABELS = 3  # per category
+MAX_REQUIRED = 2
 
 
 def _arg(labels: list[str], desc: str):
-    """`Annotated[list[Literal[*labels]] | None, desc]`; the string is what the LLM sees."""
-    return Annotated[list[Literal[tuple(labels)]] | None, desc + _ALTERNATIVES]
+    """Optional list of at most MAX_LABELS labels; `desc` is what the LLM sees."""
+    capped = Annotated[list[Literal[tuple(labels)]], Field(max_length=MAX_LABELS)]
+    return Annotated[capped | None, Field(description=desc + _ALTERNATIVES)]
 
 
 # Sound tags (CLAP).
@@ -54,3 +61,14 @@ Production = _arg(SOUND_CATEGORIES["production"], "Production styles")
 Themes = _arg(LYRIC_CATEGORIES["themes"], "What the lyrics are about")
 Sentiment = _arg(LYRIC_CATEGORIES["sentiment"], "Overall sentiment of the lyrics")
 LyricStyle = _arg(LYRIC_CATEGORIES["lyric_style"], "How the lyrics are written")
+
+# Which of the requested categories are must-haves (search_by_tags).
+Require = Annotated[
+    Annotated[list[Literal[tuple(ALL_CATEGORIES)]], Field(max_length=MAX_REQUIRED)]
+    | None,
+    Field(
+        description="At most 2 categories that MUST match, e.g. [style] for 'dark "
+        "trap' (must be trap, darker first). Every other category you give only ranks "
+        "the results. Leave empty to just get the best matches"
+    ),
+]

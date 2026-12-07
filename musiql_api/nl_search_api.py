@@ -25,7 +25,14 @@ PROXY_ERRORS = (EOFError, BrokenPipeError, ConnectionError)
 
 class NLSearchPayload(BaseModel):
     query: str = Field(..., min_length=1, max_length=500)
-    trigger: Literal["query_shape", "no_match", "ask_instead"] = "ask_instead"
+    # "play" and "queue" (from /play, /queue) want songs in play order; every
+    # other trigger only lists them.
+    trigger: Literal["query_shape", "no_match", "ask_instead", "play", "queue"] = (
+        "ask_instead"
+    )
+    # "history" (from /history) limits every result to tracks the user has
+    # played and is the only way the agent sees listening history.
+    scope: Literal["all", "history"] = "all"
 
 
 def sse(name: str, data: dict) -> str:
@@ -103,6 +110,7 @@ async def nl_search(
                 "access_level": access_level,
                 "query": payload.query,
                 "trigger": payload.trigger,
+                "scope": payload.scope,
                 "submitted_at": time.time(),
                 "job_q": job_q,
                 "cancel_ev": cancel_ev,
@@ -116,7 +124,12 @@ async def nl_search(
 
     logger.info(
         "nl-search job submitted",
-        extra={"job_id": job_id, "user_id": user_id, "trigger": payload.trigger},
+        extra={
+            "job_id": job_id,
+            "user_id": user_id,
+            "trigger": payload.trigger,
+            "scope": payload.scope,
+        },
     )
 
     async def event_stream():

@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 from musiql_api.add_music_request_api import upload_job_router
+from musiql_api.like_api import like_router
 from musiql_api.model_visualization_api import model_visualization_router
 from musiql_api.musiql_api import musiql_api_router
 from musiql_api.nl_search_api import nl_search_router
@@ -35,6 +36,7 @@ app.include_router(user_management_router)
 app.include_router(upload_job_router)
 app.include_router(model_visualization_router)
 app.include_router(nl_search_router)
+app.include_router(like_router)
 
 
 def main():

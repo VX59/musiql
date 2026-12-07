@@ -33,6 +33,10 @@ BATCH_SIZE = 16
 @lru_cache(maxsize=1)
 def load_model() -> tuple[ClapModel, ClapProcessor]:
     """Load CLAP_MODEL and its processor on CPU in eval mode (cached for the process)."""
+    # oneDNN fails on some node CPUs ("RuntimeError: could not create a primitive"
+    # in the patch-embed Conv2d). CLAP is mostly attention, so the native conv
+    # path costs little.
+    torch.backends.mkldnn.enabled = False
     model = ClapModel.from_pretrained(CLAP_MODEL).to("cpu").eval()
     processor = ClapProcessor.from_pretrained(CLAP_MODEL)
     return model, processor

@@ -2,7 +2,7 @@
 
 ``run_job`` owns the whole lifecycle of one job inside the worker process (see
 docs/nl-search.md sections 4, 5 and 7): it runs the tool-calling agent under a time
-limit, validates the proposed URIs, emits exactly one terminal ``result`` or
+limit, validates the proposed track ids, emits exactly one terminal ``result`` or
 ``error`` event and writes the NLSearchLog row. On cancellation it only writes a
 ``cancelled`` log row (best effort) and re-raises; the worker emits ``cancelled``.
 """
@@ -25,8 +25,13 @@ from loguru import logger
 
 from nl_search import log, validator
 from nl_search.context import JobContext
-from nl_search.formatting import count_rows, extract_uris
-from nl_search.prompt import FINAL_TOOL_NAME, PROMPT_VERSION, build_system_prompt
+from nl_search.formatting import count_rows, extract_ids
+from nl_search.prompt import (
+    FINAL_TOOL_NAME,
+    PROMPT_VERSION,
+    build_system_prompt,
+    build_user_message,
+)
 from nl_search.tools import ToolTraceMiddleware, build_tools
 from nl_search.validator import NLSearchResult
 from settings import get_settings
@@ -45,7 +50,8 @@ CHARS_PER_TOKEN = 4
 
 RETRY_FINAL_MESSAGE = (
     f"You did not call the {FINAL_TOOL_NAME} tool. Call {FINAL_TOOL_NAME} now with "
-    "uris (track URIs from the tool results, in play order, or an empty list) and "
+    "ids (track ids like t1 from the tool results, in play order, or an empty "
+    "list) and "
     "reason (one or two sentences)."
 )
 
@@ -98,15 +104,15 @@ def recursion_limit(max_steps: int) -> int:
 
 def _tool_summary(msg: ToolMessage) -> str:
     text = msg.content if isinstance(msg.content, str) else str(msg.content)
-    uris = sorted(extract_uris(text), key=text.find)
-    return f"{msg.name} -> {count_rows(text)} rows (trimmed): {', '.join(uris)}"
+    ids = extract_ids(text)
+    return f"{msg.name} -> {count_rows(text)} rows (trimmed): {', '.join(ids)}"
 
 
 def trim_history(messages: list) -> list:
     """Replace older tool results with one-line summaries when the context gets large.
 
-    The last ``KEEP_FULL_TOOL_RESULTS`` tool results stay intact. ``ctx.seen_uris``
-    still holds every URI, so trimming never causes a ``not_seen`` rejection.
+    The last ``KEEP_FULL_TOOL_RESULTS`` tool results stay intact. ``ctx.refs``
+    still holds every issued id, so trimming never causes a ``not_seen`` rejection.
     """
     chars = sum(len(str(m.content)) for m in messages)
     if FIXED_PROMPT_TOKENS + chars // CHARS_PER_TOKEN < TRIM_AT_TOKENS:
@@ -165,7 +171,7 @@ class JobMiddleware(AgentMiddleware):
         logger.info(f"nl_search: invalid structured output, retrying ({exc})")
         return (
             f"Invalid {FINAL_TOOL_NAME} call: {exc}\n"
-            f"Call {FINAL_TOOL_NAME} again with uris (a list of track URI strings) "
+            f"Call {FINAL_TOOL_NAME} again with ids (a list of track ids like t1) "
             "and reason (a short string)."
         )
 
@@ -192,7 +198,7 @@ async def _run_agent(ctx: JobContext, mw: JobMiddleware) -> NLSearchResult:
     agent = create_agent(
         get_llm(),
         tools=build_tools(ctx),
-        system_prompt=build_system_prompt(datetime.now().astimezone()),
+        system_prompt=build_system_prompt(),
         response_format=ToolStrategy(
             NLSearchResult,
             handle_errors=mw.on_structured_error,
@@ -204,7 +210,20 @@ async def _run_agent(ctx: JobContext, mw: JobMiddleware) -> NLSearchResult:
     config = {"recursion_limit": recursion_limit(settings.nl_search_max_steps)}
 
     out = await agent.ainvoke(
-        {"messages": [{"role": "user", "content": ctx.query}]}, config=config
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": build_user_message(
+                        ctx.query,
+                        datetime.now().astimezone(),
+                        ctx.trigger,
+                        ctx.scope,
+                    ),
+                }
+            ]
+        },
+        config=config,
     )
     result = out.get("structured_response")
 
@@ -289,7 +308,7 @@ async def run_job(ctx: JobContext) -> None:
             _run_agent(ctx, mw), timeout=settings.nl_search_timeout_s
         )
         _append_llm_entry(ctx, mw)
-        tracks, rejected = await validator.validate_and_hydrate(ctx, result.uris)
+        tracks, rejected = await validator.validate_and_hydrate(ctx, result.ids)
     except asyncio.CancelledError:
         await _write_cancelled_log(ctx, mw)
         raise
