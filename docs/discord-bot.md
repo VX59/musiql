@@ -13,7 +13,7 @@ Slash commands (server-only):
 |---|---|
 | `/play <query>` | Join your voice channel and play the results now: the first track starts (interrupting whatever is playing) and the rest go to the front of the queue |
 | `/queue <query>` | Add the results to the end of the queue |
-| `/search <query>` | List matches. Pick one from the menu, then **Play now**, **Queue**, **Add to / Remove from library**, **More like this** (GraphAMP recommendations for it) or **Play all**. Only the person who searched can use the buttons; they stop working after 10 minutes |
+| `/search <query>` | List matches. Pick one from the menu, then **Play now**, **Queue**, **Add to / Remove from library**, **More like this** (GraphAMP recommendations for it) or **Play all**. Only the person who searched can use the buttons; they stop working after 10 minutes unused |
 | `/skip` `/pause` `/resume` `/stop` | Playback control (`/stop` clears the queue and stays in the channel) |
 | `/nowplaying` `/upnext` | Show the current track, and the next 15 queued tracks |
 | `/shuffle` | Shuffle the queue |

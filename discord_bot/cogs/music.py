@@ -35,6 +35,7 @@ SEARCH_VIEW_TIMEOUT_S = 600.0
 UPNEXT_SHOWN = 15
 QUEUED_SHOWN = 10
 REASON_MAX = 300
+EMBED_DESC_MAX = 4096
 CONTROLS = ("skip", "stop", "pause", "resume", "leave")
 
 HELP_TEXT = (
@@ -153,15 +154,21 @@ def track_details(track: Track) -> str:
 def tracks_embed(
     title: str, tracks: list[Track], limit: int, *, footer: str | None = None
 ) -> discord.Embed:
-    lines = []
+    lines: list[str] = []
+    size = 0
     for i, t in enumerate(tracks[:limit], 1):
         check = " ✓" if t.in_library else ""
-        lines.append(clip(f"**{i}.** {t.title} — {track_details(t)}{check}", 380))
+        line = clip(f"**{i}.** {t.title} — {track_details(t)}{check}", 380)
+        # Embed descriptions max out at 4096; leave room for the "more" line.
+        if size + len(line) + 1 > EMBED_DESC_MAX - 40:
+            break
+        lines.append(line)
+        size += len(line) + 1
     embed = discord.Embed(
         title=clip(title, 256), description="\n".join(lines), color=EMBED_COLOR
     )
-    if len(tracks) > limit:
-        embed.description += f"\n…and {len(tracks) - limit} more"
+    if len(tracks) > len(lines):
+        embed.description += f"\n…and {len(tracks) - len(lines)} more"
     if footer:
         embed.set_footer(text=clip(footer, 2048))
     return embed
@@ -187,7 +194,7 @@ def _nl_footer(embed: discord.Embed, outcome: SearchOutcome) -> None:
 
 def playing_embed(outcome: SearchOutcome) -> discord.Embed:
     first, rest = outcome.tracks[0], len(outcome.tracks) - 1
-    desc = f"**{clip(first.display, 250)}**\n{track_details(first)}"
+    desc = f"**{clip(first.display, 250)}**\n{clip(track_details(first), 1000)}"
     if rest:
         desc += f"\n…and {rest} more queued"
     embed = discord.Embed(title="Playing", description=desc, color=EMBED_COLOR)
@@ -221,7 +228,7 @@ def now_playing_embed(track: Track, autoplayed: bool) -> discord.Embed:
     title = "Autoplay · Now playing" if autoplayed else "Now playing"
     embed = discord.Embed(
         title=title,
-        description=f"**{clip(track.display, 250)}**\n{track_details(track)}",
+        description=f"**{clip(track.display, 250)}**\n{clip(track_details(track), 1000)}",
         color=EMBED_COLOR,
     )
     if track.thumbnail_url:
@@ -439,8 +446,12 @@ class NowPlayingView(discord.ui.View):
         guild = interaction.guild
         if guild is None or guild.id != self.guild_id:
             return None
-        player = self.cog.players.get(guild)
-        if player.current is None or player.current.uri != self.track.uri:
+        player = self.cog.players.peek(guild.id)
+        if (
+            player is None
+            or player.current is None
+            or player.current.uri != self.track.uri
+        ):
             return None
         return player
 
@@ -473,10 +484,12 @@ class NowPlayingView(discord.ui.View):
             return
         if player.is_paused:
             await player.resume()
-            button.label, button.emoji = "Pause", "⏸️"
         else:
             await player.pause()
+        if player.is_paused:
             button.label, button.emoji = "Resume", "▶️"
+        else:
+            button.label, button.emoji = "Pause", "⏸️"
         await interaction.response.edit_message(view=self)
 
     @discord.ui.button(label="Add to library", emoji="⭐")
@@ -575,15 +588,20 @@ class Music(commands.Cog):
 
     async def control(self, guild: discord.Guild, action: str) -> str:
         """skip / pause / resume / stop / leave; returns the reply text."""
-        player = self.players.get(guild)
+        player = self.players.peek(guild.id)
         if action == "leave":
-            if not player.is_connected:
-                await self.players.remove(guild.id)
-                return "I'm not in a voice channel."
+            was_connected = player is not None and player.is_connected
             await self.players.remove(guild.id)
+            stray = guild.voice_client
+            if not was_connected and stray is not None:
+                # Connected without a player (shouldn't happen); leave anyway.
+                await stray.disconnect(force=True)
+                was_connected = True
+            if not was_connected:
+                return "I'm not in a voice channel."
             await self._clear_now_playing(guild.id)
             return "👋 Left the voice channel."
-        if not player.is_connected:
+        if player is None or not player.is_connected:
             return "I'm not in a voice channel."
         if action == "skip":
             track = await player.skip()
@@ -750,9 +768,9 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def nowplaying_cmd(self, interaction: discord.Interaction) -> None:
         assert interaction.guild is not None
-        player = self.players.get(interaction.guild)
-        track = player.current
-        if track is None:
+        player = self.players.peek(interaction.guild.id)
+        track = player.current if player is not None else None
+        if player is None or track is None:
             await interaction.response.send_message(
                 "Nothing is playing.", ephemeral=True
             )
@@ -769,10 +787,11 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def upnext_cmd(self, interaction: discord.Interaction) -> None:
         assert interaction.guild is not None
-        player = self.players.get(interaction.guild)
-        queue = list(player.queue)
-        autoplay = "on" if player.autoplay else "off"
-        if not queue:
+        player = self.players.peek(interaction.guild.id)
+        queue = list(player.queue) if player is not None else []
+        enabled = player.autoplay if player is not None else self.settings.autoplay
+        autoplay = "on" if enabled else "off"
+        if player is None or not queue:
             await interaction.response.send_message(
                 f"The queue is empty. Autoplay is {autoplay}.", ephemeral=True
             )
@@ -795,8 +814,8 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     async def shuffle_cmd(self, interaction: discord.Interaction) -> None:
         assert interaction.guild is not None
-        player = self.players.get(interaction.guild)
-        if len(player.queue) < 2:
+        player = self.players.peek(interaction.guild.id)
+        if player is None or len(player.queue) < 2:
             await interaction.response.send_message(
                 "Not enough queued to shuffle.", ephemeral=True
             )
