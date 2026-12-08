@@ -48,6 +48,8 @@ class Settings(BaseSettings):
         "anything",
     ]
     exact_search_limit: int = 100
+    # Tracks per page of a deterministic search (/library, /history, exact).
+    search_page_size: int = 100
     like_limit: int = 25
     nl_search_concurrency: int = 1
     nl_search_max_steps: int = 10
