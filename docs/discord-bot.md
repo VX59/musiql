@@ -7,21 +7,37 @@ ffmpeg into Discord voice.
 
 ## What it does
 
-Slash commands:
+Slash commands (server-only):
 
 | Command | Effect |
 |---|---|
-| `/play <query>` | Join your voice channel and play the top match (or queue it if something is playing) |
-| `/queue <query>` | Add to the end of the queue |
-| `/search <query>` | List matches to pick from |
-| `/skip` `/pause` `/resume` `/stop` | Playback control (`/stop` clears the queue) |
-| `/nowplaying` `/upnext` | Show the current track and the queue |
+| `/play <query>` | Join your voice channel and play the results now: the first track starts (interrupting whatever is playing) and the rest go to the front of the queue |
+| `/queue <query>` | Add the results to the end of the queue |
+| `/search <query>` | List matches. Pick one from the menu, then **Play now**, **Queue**, **Add to / Remove from library**, **More like this** (GraphAMP recommendations for it) or **Play all**. Only the person who searched can use the buttons; they stop working after 10 minutes |
+| `/skip` `/pause` `/resume` `/stop` | Playback control (`/stop` clears the queue and stays in the channel) |
+| `/nowplaying` `/upnext` | Show the current track, and the next 15 queued tracks |
 | `/shuffle` | Shuffle the queue |
-| `/autoplay` | Toggle autoplay for this server |
+| `/autoplay [enabled]` | Turn autoplay on or off for this server (toggles without `enabled`) |
 | `/leave` | Disconnect from voice |
 
-You can also @mention the bot with a query in chat (`@musiql daft punk around the world`)
-to play it.
+`/play` and `/queue` need you to be in a voice channel; `/search` doesn't.
+Natural-language searches can take a while; the reply shows the search's
+progress while it runs.
+
+When a track starts, the bot posts a "Now playing" message (prefixed
+"Autoplay ·" for recommendations) in the channel the last command came from,
+with **Skip**, **Pause/Resume** and **Add to library** buttons. It deletes the
+previous one, so there is only one at a time.
+
+You can also @mention the bot in chat:
+
+| Message | Effect |
+|---|---|
+| `@musiql daft punk around the world` (or `play ...`) | Like `/play` |
+| `@musiql queue <query>` | Like `/queue` |
+| `@musiql search <query>` or `@musiql ?<query>` | Like `/search` |
+| `@musiql skip` / `pause` / `resume` / `stop` / `leave` | Playback control |
+| `@musiql` alone, or `help` | Short help |
 
 Queries use musiql's search grammar, the same one the web player uses, including
 natural-language queries (see `docs/nl-search.md`). `@library` refers to the
@@ -46,12 +62,15 @@ GraphAMP model. That model is trained from the bot account's listening history.
    | View Channels | 1<<10 | 1024 |
    | Send Messages | 1<<11 | 2048 |
    | Embed Links | 1<<14 | 16384 |
+   | Read Message History | 1<<16 | 65536 |
    | Connect | 1<<20 | 1048576 |
    | Speak | 1<<21 | 2097152 |
-   | **Total** | | **3165184** |
+   | **Total** | | **3230720** |
+
+   Read Message History is needed to reply to @mentions.
 
    ```
-   https://discord.com/oauth2/authorize?client_id=CLIENT_ID&scope=bot+applications.commands&permissions=3165184
+   https://discord.com/oauth2/authorize?client_id=CLIENT_ID&scope=bot+applications.commands&permissions=3230720
    ```
 
 5. For instant slash-command updates while iterating, set `DISCORD_GUILD_ID`
