@@ -5,7 +5,7 @@ from datetime import datetime
 from settings import get_settings
 
 # Bump whenever the prompt text changes; stored on every NLSearchLog row.
-PROMPT_VERSION = "v12"
+PROMPT_VERSION = "v14"
 
 FINAL_TOOL_NAME = "NLSearchResult"
 
@@ -76,20 +76,31 @@ _MODE_LINES = {
 
 # Added for /history jobs only; ordinary jobs never mention listening history.
 _HISTORY_LINE = (
-    "Only songs the user has listened to before can be returned, and every tool "
-    "only finds those. Use get_my_history and get_last_played for play counts, "
-    "skips and when they were played."
+    "Only songs the user has listened to can be returned, and every tool is "
+    "already limited to them, so search as usual. For a time window or "
+    "favourites add played_since and sort=most_played, e.g. 'my favourite rap "
+    "from last month' -> search_by_tags style=[trap, street rap, melodic rap], "
+    "played_since=30d, sort=most_played; 'chill stuff from this week' -> "
+    "search_by_tags mood=[chill], played_since=7d; 'my most played Drake' -> "
+    "search_tracks artist=Drake, sort=most_played. Use get_my_history only for "
+    "play counts or skips with no genre or mood."
 )
 
 
 def build_user_message(
-    query: str, now: datetime, trigger: str = "", scope: str = "all"
+    query: str, now: datetime, trigger: str = "", scope: str = "all", hints: str = ""
 ) -> str:
-    """The user's query, then the mode, the /history scope if set, and the current
+    """The user's query, then the catalog matches the server found in it (see
+    nl_search/hints.py), the mode, the /history scope if set, and the current
     date and time. Kept out of the system prompt so the cached prefix stays
     identical for every job."""
     when = now.isoformat(timespec="minutes")
     mode = _MODE_LINES[trigger in PLAY_ORDER_TRIGGERS]
     if scope == "history":
         mode = f"{mode} {_HISTORY_LINE}"
+    if hints:
+        query = (
+            f"{query}\n\nThe request names these, found in the catalog; pass their "
+            f"ids to tools (e.g. search_similar seed_ids, search_tracks artist): {hints}"
+        )
     return f"{query}\n\n({mode} Current date and time: {when}, {now.strftime('%A')})"

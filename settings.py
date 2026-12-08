@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     nl_search_timeout_s: float = 150
     nl_search_max_songs: int = 10
     nl_search_tool_row_limit: int = 15
+    # llama-server's -c, and the generation cap per model call. Old tool results
+    # are trimmed so prompt + generation fits (nl_search/agent.py).
+    llm_context_tokens: int = 8192
+    llm_max_tokens: int = 512
     nl_search_queue_max: int = 20
 
     env: str

@@ -186,6 +186,37 @@ def _played(user_id: str, uri_col=MusiqlRepository.uri):
     )
 
 
+def _window(since: str | None, until: str | None):
+    """(start, end) datetimes for a since/until pair, relative to now. A bare date
+    as `until` includes that whole day."""
+    start = parse_time(since) if since else None
+    end = None
+    if until:
+        end = parse_time(until)
+        if len(until.strip()) == 10:  # bare date: include that whole day
+            end += timedelta(days=1)
+    if start is not None and end is not None and end <= start:
+        raise ValueError(
+            "until must be later than since; leave until empty for up to now"
+        )
+    return start, end
+
+
+def _plays(user_id: str, since: str | None = None, until: str | None = None):
+    """Subquery (uri, plays, last_played) over the user's plays in a window."""
+    start, end = _window(since, until)
+    stmt = select(
+        MusiqlHistory.uri.label("uri"),
+        func.count(MusiqlHistory.id).label("plays"),
+        func.max(MusiqlHistory.listened_at).label("last_played"),
+    ).where(MusiqlHistory.user_id == user_id)
+    if start is not None:
+        stmt = stmt.where(MusiqlHistory.listened_at >= start)
+    if end is not None:
+        stmt = stmt.where(MusiqlHistory.listened_at < end)
+    return stmt.group_by(MusiqlHistory.uri).subquery("plays")
+
+
 def _album_played(user_id: str):
     """EXISTS: the user has played a track on the album in the enclosing query."""
     return (
@@ -555,6 +586,23 @@ def _error_message(call: dict, content: str) -> ToolMessage:
 # --------------------------------------------------------------------------- #
 
 
+# /history-only arguments of search_tracks and search_by_tags. Ordinary jobs never
+# see them: SchemaMiddleware drops them from the schema the model gets.
+PlayedSince = Annotated[
+    str | None,
+    "Only tracks I played since then, counted back from now: 7d, 24h, yesterday "
+    "or an ISO date",
+]
+PlayedUntil = Annotated[
+    str | None, "End of the played window; leave empty to mean up to now"
+]
+Sort = Annotated[
+    Literal["most_played", "recently_played"] | None,
+    "Order by my plays in the window instead of relevance",
+]
+HISTORY_ARGS = ("played_since", "played_until", "sort")
+
+
 def build_tools(ctx: JobContext) -> list[BaseTool]:
     """The agent's tools for one job. With ctx.scope == "history" every
     track-returning tool only returns tracks the user has played, artists and
@@ -571,6 +619,28 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         """Limit a track-URI query to played tracks in the history scope."""
         return stmt.where(_played(user_id)) if history else stmt
 
+    def with_plays(stmt: Select, since, until, sort, order: list) -> Select:
+        """History scope: join the plays in the window (limiting the query to
+        tracks played in it), add the play count as a column and order by
+        `sort`, then `order`. Otherwise just `order`."""
+        if not history:
+            return stmt.order_by(*order, MusiqlRepository.uri)
+        plays = _plays(user_id, since, until)
+        stmt = stmt.join(plays, plays.c.uri == MusiqlRepository.uri).add_columns(
+            plays.c.plays
+        )
+        if sort == "most_played":
+            order = [plays.c.plays.desc(), plays.c.last_played.desc(), *order]
+        elif sort == "recently_played":
+            order = [plays.c.last_played.desc(), *order]
+        return stmt.order_by(*order, MusiqlRepository.uri)
+
+    def play_columns(rows) -> dict:
+        """format_tracks kwargs adding a plays column in the history scope."""
+        if not history:
+            return {}
+        return {"extra_columns": ["plays"], "extras": [[r.plays] for r in rows]}
+
     @tool
     async def search_tracks(
         title: Title = None,
@@ -582,18 +652,32 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         max_duration_s: MaxDuration = None,
         added_by: AddedBy = None,
         in_my_library: InMyLibrary = None,
+        played_since: PlayedSince = None,
+        played_until: PlayedUntil = None,
+        sort: Sort = None,
         limit: Limit = None,
     ) -> str:
         """Search all tracks by title, artist, album, release year, length or
         uploader. With no filters it returns the newest tracks."""
         filters = locals()
-        stmt = scoped(_apply_track_filters(_track_uri_stmt(), filters))
+        stmt = _apply_track_filters(_track_uri_stmt(), filters)
         library = _library_condition(user_id, in_my_library)
         if library is not None:
             stmt = stmt.where(library)
-        stmt = stmt.order_by(MusiqlRepository.created.desc(), MusiqlRepository.uri)
+        stmt = with_plays(
+            stmt, played_since, played_until, sort, [MusiqlRepository.created.desc()]
+        )
         async with ctx.session_maker() as session:
-            result = await _track_list(session, stmt, _cap(limit, row_limit))
+            rows, more = await _fetch_limited(session, stmt, _cap(limit, row_limit))
+            hydrated = await _hydrate(session, [r[0] for r in rows])
+        rows = [r for r in rows if r[0] in hydrated]
+        result = (
+            format_tracks(
+                [hydrated[r[0]] for r in rows], more=more, **play_columns(rows)
+            )
+            if rows
+            else NO_TRACKS
+        )
         text_filters = [title, artist, album, added_by]
         if result == NO_TRACKS and sum(1 for f in text_filters if f) > 1:
             return NO_TRACKS_MULTI
@@ -619,6 +703,9 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         released_after: ReleasedAfter = None,
         released_before: ReleasedBefore = None,
         in_my_library: InMyLibrary = None,
+        played_since: PlayedSince = None,
+        played_until: PlayedUntil = None,
+        sort: Sort = None,
         limit: Limit = None,
     ) -> str:
         """Find tracks by how they sound (style, mood, energy, instruments, …) or
@@ -644,9 +731,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 "give at least one tag; use search_tracks for other filters"
             )
         conditions, match_count = _tag_query(filters, require)
-        stmt = scoped(
-            _apply_track_filters(_track_uri_stmt(), filters).where(*conditions)
-        )
+        stmt = _apply_track_filters(_track_uri_stmt(), filters).where(*conditions)
         library = _library_condition(user_id, in_my_library)
         if library is not None:
             stmt = stmt.where(library)
@@ -655,7 +740,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         order += (
             [rank.desc()] if rank is not None else [MusiqlRepository.created.desc()]
         )
-        stmt = stmt.order_by(*order, MusiqlRepository.uri)
+        stmt = with_plays(stmt, played_since, played_until, sort, order)
         async with ctx.session_maker() as session:
             rows, more = await _fetch_limited(session, stmt, _cap(limit, row_limit))
             if not rows:
@@ -672,6 +757,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                             "released_after",
                             "released_before",
                             "in_my_library",
+                            "played_since",
+                            "played_until",
                         )
                         if filters.get(name) is not None
                     ],
@@ -679,11 +766,15 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             uris = [r[0] for r in rows]
             hydrated = await _hydrate(session, uris)
             matched = await _matched_tags(session, uris, filters)
-        uris = [u for u in uris if u in hydrated]
+        rows = [r for r in rows if r[0] in hydrated]
+        extra_columns, extras = ["tags"], [[matched.get(r[0], "")] for r in rows]
+        if history:
+            extra_columns.append("plays")
+            extras = [[*e, r.plays] for e, r in zip(extras, rows, strict=True)]
         return format_tracks(
-            [hydrated[u] for u in uris],
-            extra_columns=["tags"],
-            extras=[[matched.get(u, "")] for u in uris],
+            [hydrated[r[0]] for r in rows],
+            extra_columns=extra_columns,
+            extras=extras,
             more=more,
         )
 
@@ -728,8 +819,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         library = _library_condition(user_id, in_my_library)
         if library is not None:
             where.append(library)
-        if history:
-            where.append(_played(user_id))
+        # The /history filter is never dropped; the others may be (below).
+        scope_where = [_played(user_id)] if history else []
         async with ctx.session_maker() as session:
             seed_note = ""
             if not seeds:
@@ -754,7 +845,20 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             cap = _cap(limit, row_limit)
             # Oversample: copies of the seed song and repeated copies of one song
             # (same recording under another uri) are dropped below.
-            rows = await similar_tracks(session, found, limit=cap + 10, where=where)
+            rows = await similar_tracks(
+                session, found, limit=cap + 10, where=[*where, *scope_where]
+            )
+            if not rows and where:
+                # The 4B model sometimes fills in tag, year and library filters
+                # nobody asked for; nothing matches and it wanders off to
+                # search_by_tags. Fall back to the seed alone and say so.
+                rows = await similar_tracks(
+                    session, found, limit=cap + 10, where=scope_where
+                )
+                if rows:
+                    note += (
+                        "note: nothing matched those filters, so these ignore them\n"
+                    )
             if not rows:
                 return note + NO_TRACKS
             hydrated = await _hydrate(session, [u for u, _ in rows] + found)
@@ -1015,8 +1119,9 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             "plays = most played first, recent = latest first",
         ] = "plays",
     ) -> str:
-        """Summarize what I listened to in a time window, with play counts. Use
-        skipped to find tracks I skipped or let play."""
+        """My play counts and skips in a time window, across every genre. To
+        narrow by genre, mood or artist, use search_by_tags or search_tracks
+        with played_since and sort instead."""
         threshold = 0.5 if skip_threshold is None else float(skip_threshold)
         plays = func.count(MusiqlHistory.id).label("plays")
         avg_fraction = func.avg(MusiqlHistory.duration_played).label("avg_fraction")
@@ -1026,16 +1131,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             .where(MusiqlHistory.user_id == user_id)
             .group_by(MusiqlHistory.uri)
         )
-        start = parse_time(since) if since else None
-        end = None
-        if until:
-            end = parse_time(until)
-            if len(until.strip()) == 10:  # bare date: include that whole day
-                end += timedelta(days=1)
-        if start is not None and end is not None and end <= start:
-            raise ValueError(
-                "until must be later than since; leave until empty for up to now"
-            )
+        start, end = _window(since, until)
         if start is not None:
             stmt = stmt.where(MusiqlHistory.listened_at >= start)
         if end is not None:

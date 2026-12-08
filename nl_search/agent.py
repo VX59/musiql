@@ -26,13 +26,15 @@ from loguru import logger
 from nl_search import log, validator
 from nl_search.context import JobContext
 from nl_search.formatting import count_rows, extract_ids
+from nl_search.hints import catalog_hints
 from nl_search.prompt import (
     FINAL_TOOL_NAME,
     PROMPT_VERSION,
     build_system_prompt,
     build_user_message,
 )
-from nl_search.tools import ToolTraceMiddleware, build_tools
+from nl_search.schema import tool_specs
+from nl_search.tools import HISTORY_ARGS, ToolTraceMiddleware, build_tools
 from nl_search.validator import NLSearchResult
 from settings import get_settings
 
@@ -41,12 +43,15 @@ STRUCTURED_RETRIES = 1
 # Bound on the cancelled-row write so cancellation/shutdown is never held up.
 CANCEL_LOG_TIMEOUT_S = 2.0
 
-# History trimming (docs section 5): llama.cpp runs with an 8k context. The system
-# prompt plus tool definitions cost ~1.9k tokens; trim when messages pass this budget.
-FIXED_PROMPT_TOKENS = 1900
-TRIM_AT_TOKENS = 6000
-KEEP_FULL_TOOL_RESULTS = 2
-CHARS_PER_TOKEN = 4
+# History trimming (docs section 5): llama.cpp runs with LLM_CONTEXT_TOKENS (8k).
+# Before each model call the prompt is estimated as the measured overhead (system
+# prompt, tool schemas, chat template: the first call's prompt_tokens minus its
+# messages) plus the messages' characters / CHARS_PER_TOKEN. Measured on Qwen3:
+# tool results (pipe tables of titles, short ids, dates) run 1.8-2.2 characters
+# per token.
+CHARS_PER_TOKEN = 2
+# Headroom for the estimate being off.
+CONTEXT_MARGIN_TOKENS = 300
 
 RETRY_FINAL_MESSAGE = (
     f"You did not call the {FINAL_TOOL_NAME} tool. Call {FINAL_TOOL_NAME} now with "
@@ -88,7 +93,7 @@ def get_llm() -> ChatOpenAI:
         top_p=0.8,
         max_retries=0,
         # Caps runaway generations (Qwen3 can loop); a final answer needs ~200.
-        max_tokens=512,
+        max_tokens=settings.llm_max_tokens,
         extra_body={
             "chat_template_kwargs": {"enable_thinking": False},
             "top_k": 20,
@@ -108,31 +113,48 @@ def _tool_summary(msg: ToolMessage) -> str:
     return f"{msg.name} -> {count_rows(text)} rows (trimmed): {', '.join(ids)}"
 
 
-def trim_history(messages: list) -> list:
-    """Replace older tool results with one-line summaries when the context gets large.
+def estimate_tokens(messages: list) -> int:
+    """Rough token count of the messages' text and tool-call arguments."""
+    chars = 0
+    for m in messages:
+        chars += len(str(m.content))
+        for call in getattr(m, "tool_calls", None) or []:
+            chars += len(call.get("name", "")) + len(str(call.get("args", "")))
+    return chars // CHARS_PER_TOKEN
 
-    The last ``KEEP_FULL_TOOL_RESULTS`` tool results stay intact. ``ctx.refs``
+
+def trim_history(messages: list, budget: int, overhead: int | None) -> list:
+    """Replace tool results with one-line summaries, oldest first, until the
+    prompt is estimated to fit in ``budget`` tokens. ``overhead`` is the prompt
+    cost outside the messages; None (before the first call has been measured)
+    means don't trim. The newest tool result always stays in full. ``ctx.refs``
     still holds every issued id, so trimming never causes a ``not_seen`` rejection.
     """
-    chars = sum(len(str(m.content)) for m in messages)
-    if FIXED_PROMPT_TOKENS + chars // CHARS_PER_TOKEN < TRIM_AT_TOKENS:
+    if overhead is None or overhead + estimate_tokens(messages) <= budget:
         return messages
-    tool_idx = [i for i, m in enumerate(messages) if isinstance(m, ToolMessage)]
-    old = set(tool_idx[:-KEEP_FULL_TOOL_RESULTS])
-    if not old:
-        return messages
-    return [
-        m.model_copy(update={"content": _tool_summary(m)}) if i in old else m
-        for i, m in enumerate(messages)
-    ]
+    out = list(messages)
+    tool_idx = [i for i, m in enumerate(out) if isinstance(m, ToolMessage)]
+    for i in tool_idx[:-1]:
+        out[i] = out[i].model_copy(update={"content": _tool_summary(out[i])})
+        if overhead + estimate_tokens(out) <= budget:
+            break
+    return out
 
 
 class JobMiddleware(AgentMiddleware):
-    """Per-job model-call wrapper: trims history, counts LLM calls, time and tokens,
-    and holds the structured-output retry budget."""
+    """Per-job model-call wrapper: sends compact tool schemas, trims history,
+    counts LLM calls, time and tokens, and holds the structured-output retry
+    budget.
 
-    def __init__(self) -> None:
+    ``drop_args`` are tool arguments left out of the schemas the model sees (the
+    /history-only ones in an ordinary job)."""
+
+    def __init__(self, drop_args: tuple[str, ...] = ()) -> None:
         super().__init__()
+        self.drop_args = drop_args
+        self.tool_specs: list[dict] | None = None
+        # Prompt tokens outside the messages; measured on the first call.
+        self.overhead_tokens: int | None = None
         self.llm_calls = 0
         self.llm_ms = 0.0
         self.prompt_tokens = 0
@@ -142,9 +164,16 @@ class JobMiddleware(AgentMiddleware):
         self.llm_entry_added = False
 
     async def awrap_model_call(self, request: ModelRequest, handler):
-        trimmed = trim_history(request.messages)
-        if trimmed is not request.messages:
-            request = request.override(messages=trimmed)
+        settings = get_settings()
+        if self.tool_specs is None:
+            self.tool_specs = tool_specs(request.tools, self.drop_args)
+        budget = (
+            settings.llm_context_tokens
+            - settings.llm_max_tokens
+            - CONTEXT_MARGIN_TOKENS
+        )
+        messages = trim_history(request.messages, budget, self.overhead_tokens)
+        request = request.override(messages=messages, tools=self.tool_specs)
         self.llm_calls += 1
         started = perf_counter()
         try:
@@ -158,6 +187,10 @@ class JobMiddleware(AgentMiddleware):
                 else None
             )
             if usage:
+                if self.overhead_tokens is None and usage.get("input_tokens"):
+                    self.overhead_tokens = usage["input_tokens"] - estimate_tokens(
+                        messages
+                    )
                 self.usage_reported = True
                 self.prompt_tokens += usage.get("input_tokens", 0) or 0
                 self.completion_tokens += usage.get("output_tokens", 0) or 0
@@ -195,6 +228,7 @@ def _append_llm_entry(ctx: JobContext, mw: JobMiddleware) -> None:
 
 async def _run_agent(ctx: JobContext, mw: JobMiddleware) -> NLSearchResult:
     settings = get_settings()
+    hints = await catalog_hints(ctx)
     agent = create_agent(
         get_llm(),
         tools=build_tools(ctx),
@@ -219,6 +253,7 @@ async def _run_agent(ctx: JobContext, mw: JobMiddleware) -> NLSearchResult:
                         datetime.now().astimezone(),
                         ctx.trigger,
                         ctx.scope,
+                        hints,
                     ),
                 }
             ]
@@ -302,7 +337,7 @@ async def _write_cancelled_log(ctx: JobContext, mw: JobMiddleware) -> None:
 
 async def run_job(ctx: JobContext) -> None:
     settings = get_settings()
-    mw = JobMiddleware()
+    mw = JobMiddleware(drop_args=() if ctx.scope == "history" else HISTORY_ARGS)
     try:
         result = await asyncio.wait_for(
             _run_agent(ctx, mw), timeout=settings.nl_search_timeout_s
