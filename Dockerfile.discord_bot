@@ -1,0 +1,23 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# ffmpeg decodes the presigned-URL streams; libopus0 is loaded by discord.py
+# for voice encoding. PyNaCl/davey/cffi ship manylinux wheels, so no build tools.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ffmpeg libopus0 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY discord_bot/requirements.txt ./discord-bot-requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+ && pip install --no-cache-dir -r discord-bot-requirements.txt
+
+RUN useradd -m appuser
+COPY --chown=appuser:appuser discord_bot ./discord_bot
+USER appuser
+
+# Outbound-only (Discord gateway/voice, musiql API, S3): no ports exposed.
+CMD ["python", "-m", "discord_bot.main"]
