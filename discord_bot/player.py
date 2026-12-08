@@ -39,6 +39,8 @@ class GuildPlayer:
         self.on_now_playing = on_now_playing
         self.queue: list[Track] = []
         self.current: Track | None = None
+        # Popped from the queue, stream URL being fetched (not yet `current`).
+        self._pending: Track | None = None
         self.autoplay: bool = settings.autoplay
         self.voice: discord.VoiceClient | None = None
         # Channel where "now playing" messages go (the last one a command came from).
@@ -138,7 +140,8 @@ class GuildPlayer:
                 self.queue.extend(tracks)
             if not self._loop_running():
                 self._start_loop()
-                return 0
+                # The loop pops queue[0] right away: positions shift down by one.
+                return position - 1
             return position
 
     async def play_now(self, tracks: list[Track]) -> None:
@@ -147,7 +150,11 @@ class GuildPlayer:
             return
         async with self._lock:
             self._cancel_idle_timer()
-            self.queue[0:0] = tracks
+            pending = self._pending if self.current is None else None
+            # A queued track the loop is still fetching isn't lost: it goes
+            # right after the new ones (an autoplay pick is just dropped).
+            self.queue[0:0] = tracks + ([pending] if pending is not None else [])
+            self._pending = None
             if self._loop_running():
                 # Discard whatever the loop is fetching / end what's playing.
                 self._gen += 1
@@ -286,6 +293,7 @@ class GuildPlayer:
                 else:
                     break
                 gen = self._gen
+                self._pending = None if autoplayed else track
                 try:
                     await self._play_one(track, autoplayed, gen)
                 except asyncio.CancelledError:
@@ -294,6 +302,8 @@ class GuildPlayer:
                     log.exception(
                         "guild %s: failed to play %s", self.guild.id, track.uri
                     )
+                finally:
+                    self._pending = None
                 last, last_gen = track, gen
         finally:
             self.current = None
@@ -344,6 +354,7 @@ class GuildPlayer:
         self._paused_total = 0.0
         vc.play(source, after=after)
         self._started_at = time.monotonic()
+        self._pending = None
         self.current = track
         self._recent.append(track.uri)
         try:
@@ -407,6 +418,10 @@ class PlayerManager:
         self.settings = settings
         self.on_now_playing = on_now_playing
         self._players: dict[int, GuildPlayer] = {}
+
+    def peek(self, guild_id: int) -> GuildPlayer | None:
+        """The guild's player if it has one; never creates."""
+        return self._players.get(guild_id)
 
     def get(self, guild: discord.Guild) -> GuildPlayer:
         """The guild's player, created on first use."""
