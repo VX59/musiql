@@ -25,7 +25,7 @@ An LLM agent that answers free-text search queries by querying the Musiql databa
 
 ## 2. Request routing
 
-Exact search (substring match on title, artist, album and `added_by`) **stays**. There is no `/ask` prefix. A plain-text query only goes to the LLM when exact search can't help, and a query that is obviously a sentence never touches the exact-search tables at all.
+Exact search (substring match on title, artist, album and `added_by`) **stays**. There is no `/ask` prefix. Every plain-text query runs the exact search first and only goes to the LLM when it matches nothing. A sentence almost never substring-matches a title, artist or album, so the extra query is cheap, and a long title ("love never felt so good") is never sent to the LLM by mistake.
 
 ### Modes: list (default), `/play` and `/queue`
 
@@ -33,22 +33,22 @@ The LLM answers in one of two modes. The agent, tools and validation are the sam
 
 | Input | Mode | Result |
 |---|---|---|
-| Plain text routed to the LLM (`query_shape`, `no_match`) or the **Ask instead** button | **list** | Up to `NL_SEARCH_MAX_SONGS` (10) tracks, most relevant first, shown in the results table like an exact search. Nothing is queued or played |
+| Plain text routed to the LLM (`no_match`) or the **Ask instead** button | **list** | Up to `NL_SEARCH_MAX_SONGS` (10) tracks, most relevant first, shown in the results table like an exact search. Nothing is queued or played |
 | `/play <text>` or `/queue <text>` where `<text>` goes to the LLM | **play order** | Up to 10 tracks in play order, shown in the results table and then played or queued (below) |
 
 - **`/play` and `/queue` are prefixes, not searches of their own.** `/search/advanced` strips the prefix and runs the rest exactly as if it had been typed alone, then sets `action: "play"` or `action: "queue"` on the response. The client acts on whatever comes back:
   - an exact search: all its SQL results, in result order (`/play buy the block`);
-  - an LLM search (`query_shape` or `no_match`): the response carries `nl_reason` set to the action and `nl_query: "<text>"`, so the LLM picks songs in play order; the client acts when the `result` event arrives.
+  - an LLM search (`no_match`): the response carries `nl_reason` set to the action and `nl_query: "<text>"`, so the LLM picks songs in play order; the client acts when the `result` event arrives.
 - **`play`** plays the first track now and puts the rest at the front of the queue (`playNow`). **`queue`** puts all of them at the front of the queue without interrupting what's playing (`queueFront`), so they come up next.
 - **The text after a prefix can't be another command**, except a search command (`/like`, `/find`, `/library`, below). `/play /library` would play the whole library, so `/search/advanced` returns 400 when it starts with `/`; the search box refuses it too.
 - A prefix with no text returns an empty result. This replaces the old `/play <x>`, which returned a presigned URL for the first exact match; no client used it.
 - **The mode follows from the trigger:** `play` and `queue` mean play order, anything else means list mode. `NLSearchLog.trigger` already records it, so no migration is needed.
 - **The mode instruction goes in the user message**, next to the date and time, not in the system prompt. The cached ~5,800-token prefix stays identical for both modes ([nl-search-latency.md](nl-search-latency.md)).
 - **The search box adds the slash.** Typing `play `, `put on `, `queue `, `like ` or `find ` (but not `find me …`) at the start turns the word into a command chip and sends `/play …` etc. (`musiql-desktop/src/components/SearchBar.svelte`); `library` alone becomes `/library`.
-- **`/find <text>` is the exact search with Spotify, not the LLM, as its fallback.** `/search/advanced` strips the prefix and runs `<text>` as an exact search with both LLM routes (`query_shape`, `no_match`) turned off, and sets `find: true` and `find_query` on the response. If nothing matches, the client opens the add music panel and runs `find_query` through Spotify (`POST /external/search/`) for tracks, albums and playlists. A plain `no_match` miss still goes to the LLM and shows a "Find on Spotify" button that does the same lookup.
-- **A query is `[action] [search command] <text>`.** Actions (`/play`, `/queue`) say what the client does with the results; search commands (`/like`, `/find`, `/library`) say how they are found. So `/queue /like rock with you` queues the neighbours and `/play /find thriller` plays the library hits (on no match `/find` falls back to Spotify and nothing plays). `/queue /library chill` queues the matches in your library; `/library chill` lists them and `/library` alone lists the whole library, but `/play /library` with no search is rejected (it would play all of it). In the search box an action chip can take a second, search-command chip (`queue like rock with you`). Removing the chip sends the text as typed, where the `play`/`like` routing prefixes still send it to the LLM in list mode.
+- **`/find <text>` is the exact search with Spotify, not the LLM, as its fallback.** `/search/advanced` strips the prefix and runs `<text>` as an exact search with the LLM fallback (`no_match`) turned off, and sets `find: true` and `find_query` on the response. If nothing matches, the client opens the add music panel and runs `find_query` through Spotify (`POST /external/search/`) for tracks, albums and playlists. A plain `no_match` miss still goes to the LLM and shows a "Find on Spotify" button that does the same lookup.
+- **A query is `[action] [search command] <text>`.** Actions (`/play`, `/queue`) say what the client does with the results; search commands (`/like`, `/find`, `/library`) say how they are found. So `/queue /like rock with you` queues the neighbours and `/play /find thriller` plays the library hits (on no match `/find` falls back to Spotify and nothing plays). `/queue /library chill` queues the matches in your library; `/library chill` lists them and `/library` alone lists the whole library, but `/play /library` with no search is rejected (it would play all of it). In the search box an action chip can take a second, search-command chip (`queue like rock with you`). Removing the chip sends the text as typed, as a plain search.
 - **`/like <text>` finds songs that sound like one track, without the LLM** (`musiql_api/like_api.py`). The seed is the best title match (`database.similarity.seed_candidates`, the same ranking the `search_similar` tool uses), or failing that the newest track by a matching artist; its CLAP nearest neighbours come back as results, up to `LIKE_LIMIT` (25). The response's `like` block holds the seed (and `seeds`), up to 3 other candidates (shown as "not this one?") and `untagged` when no seed has an embedding yet. `GET /like/{uri}` does the same for a known track (the row like button and the switcher).
-- **`/like` takes natural language too.** If `<text>` looks like natural language (`looks_like_nl`) or matches no title or artist, it goes to the LLM in list mode (trigger `query_shape` or `no_match`, never the action) and the response has `then_like: true`. When the answer arrives the client posts its tracks to `POST /like` as seeds; `similar_tracks` averages their embeddings, and the neighbours are shown, then played or queued if an action was given. `/like upbeat songs for summer` means "more songs that sound like these".
+- **`/like` takes natural language too.** If `<text>` matches no title or artist, it goes to the LLM in list mode (trigger `no_match`, never the action) and the response has `then_like: true`. When the answer arrives the client posts its tracks to `POST /like` as seeds; `similar_tracks` averages their embeddings, and the neighbours are shown, then played or queued if an action was given. `/like upbeat songs for summer` means "more songs that sound like these".
 - Exact search (no LLM) is unchanged: it shows everything its SQL returns, up to `EXACT_SEARCH_LIMIT`.
 
 ### Scope: `/history`
@@ -57,7 +57,7 @@ The agent sees listening history **only** when the user asks for it with `/histo
 
 - **`/history` is a search command**, like `/library`: `/history radiohead`, `/play /history something chill from last month`. `/history` alone lists every track the user has played, most recently played first; `/play /history` and `/queue /history` with no search are rejected (400, and the search box refuses them).
 - **Any play counts**, even a skip: a track is in scope if it has any `MusiqlHistory` row for the user.
-- **Exact search first, then the LLM.** Unlike `/library`, a `/history` query that looks like natural language, or that matches nothing, goes to the LLM. The response carries `nl_scope: "history"` and the client sends it to `POST /search/nl` as `scope`.
+- **Exact search first, then the LLM.** Unlike `/library`, a `/history` query that matches nothing goes to the LLM. The response carries `nl_scope: "history"` and the client sends it to `POST /search/nl` as `scope`.
 - **The filter is in code, not the prompt.** With `scope: "history"`, `build_tools` adds `EXISTS (played by this user)` to every track query (`search_tracks`, `search_by_tags`, `search_similar`, `get_album_tracks`, `get_artist_tracks`, `get_recently_added`, `get_my_library`). `search_artists` and `search_albums` only list artists and albums with a played track. Validation rule 4c rejects any other track ([7.2](#72-validation-rules)), such as a `search_similar` seed.
 - **Separate tool sets.** History jobs get `get_my_history` and `get_last_played` and lose `get_my_past_searches`, whose tracks are not limited to history. Ordinary jobs never get the history tools. The two tool lists have different schemas, so switching between scopes costs one uncached prompt prefix in llama.cpp.
 - **History arguments on the search tools.** In `/history` jobs `search_tracks` and `search_by_tags` also take `played_since`, `played_until` (relative to now: `7d`, `yesterday`, or an ISO date) and `sort` (`most_played`, `recently_played`). They join the user's plays in that window, add a `plays` column to the result and can order by it, so "my favourite rap from last month" is one call that the database narrows to rap played in the last 30 days, most played first. `get_my_history` (plays across every genre) is only for play-count and skip questions. Ordinary jobs never see these arguments: `JobMiddleware` drops them from the schemas the model gets.
@@ -69,49 +69,37 @@ The agent sees listening history **only** when the user asks for it with `/histo
 flowchart TD
     Q[query from search box] --> S{starts with /}
     S -- yes --> CMD["parse_search_query<br/>/library, /play, /album …"]
-    S -- no --> H{"looks_like_nl(query)<br/>pure string check, no DB"}
-    H -- yes --> NL1["nl_fallback: query_shape"]
-    H -- no --> EX["exact search (ilike, LIMIT)"]
+    S -- no --> EX["exact search (ilike, LIMIT)"]
     EX -- "≥1 hit" --> R[normal results]
     EX -- "0 hits" --> NL2["nl_fallback: no_match"]
-    NL1 --> NLS["client opens POST /search/nl"]
-    NL2 --> NLS
+    NL2 --> NLS["client opens POST /search/nl"]
     R -. "user clicks 'Ask instead'" .-> NLS
 ```
 
 ### Steps
 
 1. **`/play <text>`, `/queue <text>`**: the prefix is stripped and these steps run on `<text>`; the response gets `action` ([Modes](#modes-list-default-play-and-queue)). **Other slash commands** go to `parse_search_query` (`musiql_api/musiql_api.py`), unchanged.
-2. **`looks_like_nl(query)`** is a cheap, pure function with no DB access. It returns `true` when either:
-   - the query has **≥ `NL_ROUTE_MIN_WORDS` words** (default `4`), or
-   - it **starts with an intent word or phrase** from `NL_ROUTE_PREFIXES`: `play`, `queue`, `put on`, `something`, `songs`, `music`, `stuff`, `what`, `which`, `find me`, `give me`, `i want`, `i'm in the mood`, `more like`, `like`, `anything`.
-
-   If it returns `true`, `/search/advanced` returns **without running any query**:
-   ```json
-   {"results": [], "num_results": 0, "nl_fallback": true, "nl_reason": "query_shape"}
-   ```
-3. **Otherwise the exact search runs** as it does today, with a `LIMIT` added (`EXACT_SEARCH_LIMIT`, default `100`).
+2. **The exact search runs** as it does today, with a `LIMIT` added (`EXACT_SEARCH_LIMIT`, default `100`).
    - **Any hits:** return normal results with `"nl_fallback": false`.
    - **No hits:** skip the second query (the library-membership query, which is pointless with nothing to check) and return:
      ```json
      {"results": [], "num_results": 0, "nl_fallback": true, "nl_reason": "no_match"}
      ```
-4. **When the client sees `nl_fallback: true`** it immediately opens the `/search/nl` stream with the same text ([§4](#4-job-lifecycle-and-sse-contract)).
-5. **"Ask instead":** when exact search *did* return results, the results list shows an **Ask instead** button that sends the same text to `/search/nl`. This handles short natural-language queries that happen to match a title (e.g. "love songs" matching a track called "Love Songs").
+3. **When the client sees `nl_fallback: true`** it immediately opens the `/search/nl` stream with the same text ([§4](#4-job-lifecycle-and-sse-contract)).
+4. **"Ask instead":** when exact search *did* return results, the results list shows an **Ask instead** button that sends the same text to `/search/nl`. This handles natural-language queries that happen to match a title (e.g. "love songs" matching a track called "Love Songs").
 
 ### Database cost
 
 | Path | Queries |
 |---|---|
-| Sentence-like query | Exact search: **0**. NL tools: a few small queries, each bounded by `NL_SEARCH_TOOL_ROW_LIMIT`, at most `NL_SEARCH_MAX_STEPS` of them. |
-| Short query with hits | Exact search: 2 (same as today, now with a `LIMIT`). |
-| Short query, no hits | Exact search: 1, then the NL path. |
+| Query with hits | Exact search: 2 (with a `LIMIT`). |
+| Query, no hits | Exact search: 1, then the NL path: a few small queries, each bounded by `NL_SEARCH_TOOL_ROW_LIMIT`, at most `NL_SEARCH_MAX_STEPS` of them. |
 
 If the catalog gets large, add a `pg_trgm` GIN index on `MusiqlRepository.title`, `Albums.album_name` and `Artists.artist_name` so `ilike '%x%'` stays fast without full scans.
 
 ### Tuning
 
-`NL_ROUTE_MIN_WORDS` and `NL_ROUTE_PREFIXES` are guesses. Put them in `settings.py` and log every routing decision (`query`, `route`, `nl_reason`, `num_results`) so they can be tuned from real use. A high rate of "Ask instead" clicks means the threshold is too high or the prefix list too short.
+Every routing decision is logged (`query`, `route`, `nl_reason`, `num_results`). A high rate of "Ask instead" clicks shows how often a natural-language query substring-matches something; an earlier word-count and intent-prefix heuristic (`looks_like_nl`) was removed because it sent long titles straight to the LLM.
 
 ---
 
@@ -564,7 +552,7 @@ class NLSearchLog(Base):
 ```
 
 - Index `(user_id, created_at DESC)` for `get_my_past_searches`.
-- `trigger` comes from the routing decision ([§2](#2-request-routing)). The client sends it in the `/search/nl` body (`{"query", "trigger"}`). That gives routing-tuning data for free: a high share of `ask_instead` means `looks_like_nl` is too conservative.
+- `trigger` comes from the routing decision ([§2](#2-request-routing)). The client sends it in the `/search/nl` body (`{"query", "trigger"}`). That gives routing-tuning data for free: a high share of `ask_instead` means exact search often matches natural-language queries.
 - `trace` is the largest column. If the table grows, null out `trace` on rows older than about 30 days and keep the rest.
 - Writing the log is best effort. A failed insert is logged and never turns a `result` into an `error`.
 - Added with an Alembic migration (`uv run alembic revision --autogenerate -m "nl search log"`).
@@ -628,7 +616,7 @@ Files: `musiql-desktop/src/stores/player.js` and the search component.
 - **Validation rule 2 (`not_seen`):** stays. Users won't type URIs, so it only ever catches made-up URIs.
 
 **Open**
-- **Routing thresholds.** `NL_ROUTE_MIN_WORDS` and `NL_ROUTE_PREFIXES` need tuning from `NLSearchLog.trigger` and the routing logs. If a word-count and prefix check proves too crude, a tiny classifier could replace `looks_like_nl`. That adds latency to every search, though, so only do it if the data justifies it.
+- **Routing.** Exact search always runs first. If `ask_instead` turns out to be common, a pre-check (word count, intent prefixes or a tiny classifier) could send obvious sentences straight to the LLM, but it must not misroute long titles.
 
 **Later**
 - ~~**Data enrichment.**~~ Done: tags, CLAP embeddings, `search_by_tags` and `search_similar`. See [nl-search-tags.md](nl-search-tags.md).

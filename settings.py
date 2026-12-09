@@ -28,25 +28,6 @@ class Settings(BaseSettings):
     tagger_poll_seconds: int = 30
 
     nl_search_enabled: bool = True
-    nl_route_min_words: int = 4
-    nl_route_prefixes: list[str] = [
-        "play",
-        "queue",
-        "put on",
-        "something",
-        "songs",
-        "music",
-        "stuff",
-        "what",
-        "which",
-        "find me",
-        "give me",
-        "i want",
-        "i'm in the mood",
-        "more like",
-        "like",
-        "anything",
-    ]
     exact_search_limit: int = 100
     # Tracks per page of a deterministic search (/library, /history, exact).
     search_page_size: int = 100

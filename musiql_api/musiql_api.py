@@ -27,7 +27,6 @@ from database.models import (
     UserLirbary,
     Users,
 )
-from nl_search.routing import looks_like_nl
 from settings import Settings, get_settings
 from utility import timer_log
 
@@ -345,29 +344,19 @@ async def _like_search(
     payload: AdvancedSearchPayload,
 ) -> dict:
     """`/like <text>`. A title or artist resolves to one seed (like_api.py).
-    Natural language, or text that matches nothing, goes to the LLM like any
-    search; `then_like` tells the client to post the tracks it picks to
-    POST /like as seeds, whose embeddings are averaged."""
-    nl_shape = bool(
-        text
-        and settings.nl_search_enabled
-        and looks_like_nl(text, settings.nl_route_min_words, settings.nl_route_prefixes)
-    )
-    if not nl_shape:
-        response = await like_from_text(
-            session_maker, text, user_id, settings.like_limit
+    Text that matches nothing goes to the LLM like any search; `then_like`
+    tells the client to post the tracks it picks to POST /like as seeds, whose
+    embeddings are averaged."""
+    response = await like_from_text(session_maker, text, user_id, settings.like_limit)
+    if response["like"]["seeds"] or not text or not settings.nl_search_enabled:
+        response["action"] = action
+        _log_routing(
+            payload.search_term, user_id, "like", None, response["num_results"]
         )
-        if response["like"]["seeds"] or not text or not settings.nl_search_enabled:
-            response["action"] = action
-            _log_routing(
-                payload.search_term, user_id, "like", None, response["num_results"]
-            )
-            return response
+        return response
     # List mode (the trigger is the reason, not the action): the LLM picks
     # seeds; the action applies to their neighbours.
-    response = _nl_fallback_response(
-        text, user_id, "query_shape" if nl_shape else "no_match"
-    )
+    response = _nl_fallback_response(text, user_id, "no_match")
     response["action"] = action
     response["then_like"] = True
     return response
@@ -467,16 +456,6 @@ async def advanced_search_songs(
         # The client sends this to /search/nl as `scope`.
         response["nl_scope"] = "history" if history else "all"
         return response
-
-    if (
-        not is_command
-        and nl_enabled
-        and not payload.cursor
-        and looks_like_nl(
-            query, settings.nl_route_min_words, settings.nl_route_prefixes
-        )
-    ):
-        return nl_fallback("query_shape")
 
     keys, command = parse_search_query(
         f"{HISTORY_COMMAND} {query}".strip() if history else query, user_id

@@ -10,3 +10,6 @@
 [submodule "internal_tools"]
 	path = internal_tools
 	url = git@github.com:VX59/internal_tools.git
+[submodule "musiql-kg"]
+	path = musiql-kg
+	url = git@github.com:VX59/musiql-kg.git
