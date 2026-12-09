@@ -1,6 +1,7 @@
 import json
 
 import networkx as nx
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.future import select
@@ -46,31 +47,42 @@ async def _enrich_nodes(
 
 
 def _build_subgraph(
-    graph: nx.DiGraph,
+    model: tuple[list[str], np.ndarray],
     seed_uri: str | None,
     depth: int,
     top_k: int,
 ) -> nx.DiGraph:
     """Return a pruned subgraph: ego-graph if seed given, else top-k trimmed full graph."""
-    if seed_uri:
-        if seed_uri not in graph:
-            return nx.DiGraph()
-        ego = nx.ego_graph(graph, seed_uri, radius=depth)
-    else:
-        ego = graph
+    uris, cumw = model
+    # get_model keeps row-wise cumulative weights; recover the weights.
+    W = np.diff(cumw, axis=1, prepend=0)
+    idx = {uri: i for i, uri in enumerate(uris)}
 
-    # Keep only top_k outgoing edges per node by weight
+    if seed_uri:
+        if seed_uri not in idx:
+            return nx.DiGraph()
+        # nodes within `depth` transitions of the seed
+        in_ego = np.zeros(len(uris), dtype=bool)
+        frontier = np.zeros(len(uris), dtype=bool)
+        in_ego[idx[seed_uri]] = frontier[idx[seed_uri]] = True
+        for _ in range(depth):
+            frontier = (W[frontier] > 0).any(axis=0) & ~in_ego
+            if not frontier.any():
+                break
+            in_ego |= frontier
+    else:
+        in_ego = np.ones(len(uris), dtype=bool)
+
+    # Keep only top_k outgoing transitions per node by weight
     pruned = nx.DiGraph()
-    pruned.add_nodes_from(ego.nodes())
-    for node in ego.nodes():
-        out_edges = sorted(
-            ego.out_edges(node, data=True),
-            key=lambda e: e[2].get("weight", 0),
-            reverse=True,
-        )[:top_k]
-        for u, v, data in out_edges:
-            if v in ego:
-                pruned.add_edge(u, v, **data)
+    ego_nodes = np.flatnonzero(in_ego)
+    pruned.add_nodes_from(uris[i] for i in ego_nodes)
+    for i in ego_nodes:
+        targets = np.flatnonzero(W[i] > 0)
+        top = targets[np.argsort(-W[i, targets], kind="stable")[:top_k]]
+        for j in top:
+            if in_ego[j]:
+                pruned.add_edge(uris[i], uris[j], weight=float(W[i, j]))
 
     return pruned
 
@@ -85,13 +97,13 @@ async def get_model_graph(
     user_id: str = Depends(get_current_user),
 ):
     try:
-        graph: nx.DiGraph = get_model(model_uri)
+        model = get_model(model_uri)
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Model not found"
         )
 
-    subgraph = _build_subgraph(graph, seed_uri, depth, top_k)
+    subgraph = _build_subgraph(model, seed_uri, depth, top_k)
     uris = list(subgraph.nodes())
     metadata = await _enrich_nodes(uris, session_maker)
 
@@ -130,13 +142,13 @@ async def get_model_graph_viz(
     user_id: str = Depends(get_current_user),
 ):
     try:
-        graph: nx.DiGraph = get_model(model_uri)
+        model = get_model(model_uri)
     except Exception:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Model not found"
         )
 
-    subgraph = _build_subgraph(graph, seed_uri, depth, top_k)
+    subgraph = _build_subgraph(model, seed_uri, depth, top_k)
     uris = list(subgraph.nodes())
     metadata = await _enrich_nodes(uris, session_maker)
 
