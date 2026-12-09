@@ -1,5 +1,4 @@
 import json
-from typing import Optional
 
 import networkx as nx
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -10,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 from authtoken_api import get_current_user
 from database.db import get_session
 from database.models import Artists, MusiqlRepository, RecordArtistAssociation
+
 from .models_api import get_model
 
 model_visualization_router = APIRouter()
@@ -47,7 +47,7 @@ async def _enrich_nodes(
 
 def _build_subgraph(
     graph: nx.DiGraph,
-    seed_uri: Optional[str],
+    seed_uri: str | None,
     depth: int,
     top_k: int,
 ) -> nx.DiGraph:
@@ -79,7 +79,7 @@ def _build_subgraph(
 async def get_model_graph(
     model_uri: str,
     top_k: int = 10,
-    seed_uri: Optional[str] = None,
+    seed_uri: str | None = None,
     depth: int = 2,
     session_maker: sessionmaker = Depends(get_session),
     user_id: str = Depends(get_current_user),
@@ -124,7 +124,7 @@ async def get_model_graph(
 async def get_model_graph_viz(
     model_uri: str,
     top_k: int = 10,
-    seed_uri: Optional[str] = None,
+    seed_uri: str | None = None,
     depth: int = 2,
     session_maker: sessionmaker = Depends(get_session),
     user_id: str = Depends(get_current_user),

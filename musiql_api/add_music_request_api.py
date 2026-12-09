@@ -1,32 +1,33 @@
 import os
-import requests
 import pickle
 
-from fastapi import APIRouter, HTTPException, status, Depends
+import requests
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy.orm import sessionmaker
 from sqlalchemy.future import select
+from sqlalchemy.orm import sessionmaker
+
+from authtoken_api import get_current_user
+from boto3_tools import S3, get_S3
+from database.db import get_session
 from database.models import (
-    UploadJobs,
+    Artists,
     MusiqlRepository,
     RecordArtistAssociation,
-    Artists,
+    UploadJobs,
 )
-from authtoken_api import get_current_user
-
+from settings import Settings, get_settings
 from utility import (
-    SourceTypes,
-    JobTypes,
     JobStatus,
+    JobTypes,
+    SourceTypes,
+    load_codes,
     make_uri,
     retry,
-    load_codes,
     timer_log,
 )
-from database.db import get_session
-from boto3_tools import S3, get_S3
-from settings import Settings, get_settings
-from .data_models import spotify_item, spotify_playlist, spotify_album
+
+from .data_models import spotify_album, spotify_item, spotify_playlist
 
 settings: Settings = get_settings()
 
@@ -109,6 +110,8 @@ def save_playlist(code_holder, playlist_id, job_uri):
     url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
     headers = {"Authorization": f"Bearer {code_holder['access_token']}"}
 
+    first_page = True
+
     while url:
 
         @retry(code_holder, label="get playlist metadata chunk")
@@ -121,18 +124,31 @@ def save_playlist(code_holder, playlist_id, job_uri):
         if "error" in data:
             raise HTTPException(status_code=response.status_code, detail=data["error"])
 
-        if not all_items:
-            next = data["items"]["next"]
-            items = data["items"]["items"]
+        if first_page:
+            # The playlist object nests the first page of entries under "items"
+            # (formerly "tracks"). Spotify omits it entirely for playlists the
+            # authenticated user doesn't own or collaborate on.
+            page = data.get("items") or data.get("tracks")
+            if page is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Spotify returned no items for playlist {playlist_id}; "
+                        "it is likely not owned by or shared with the linked "
+                        "Spotify account"
+                    ),
+                )
+            first_page = False
         else:
-            next = data["next"]
-            items = data["items"]
+            page = data
 
-        all_items.extend(items)
-        url = next
+        all_items.extend(page.get("items") or [])
+        url = page.get("next")
 
     items_obj: list[spotify_item] = [
-        spotify_item.create_from_dict(entry["item"]) for entry in all_items
+        spotify_item.create_from_dict(track)
+        for entry in all_items
+        if (track := entry.get("item") or entry.get("track")) is not None
     ]
 
     s3_key = f"add_music_jobs/{job_uri}.dump"
@@ -376,8 +392,13 @@ async def add_music(
     async with session_maker() as session:
         print(f"spotify:track:{payload.source_uri}")
         if payload.source_type == SourceTypes.track:
-            check_repository = select(MusiqlRepository).where(
-                MusiqlRepository.external_uri == f"spotify:track:{payload.source_uri}"
+            check_repository = (
+                select(MusiqlRepository.uri)
+                .where(
+                    MusiqlRepository.external_uri
+                    == f"spotify:track:{payload.source_uri}"
+                )
+                .limit(1)
             )
 
             async with timer_log(label="check repository for track"):

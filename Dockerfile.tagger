@@ -1,0 +1,26 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+ENV PYTHONPATH=/app \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HF_HOME=/models/hf
+
+# libsndfile1 for soundfile; ffmpeg so librosa/audioread can decode mp3 fallbacks
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libsndfile1 ffmpeg \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY tagging/requirements.txt ./tagging-requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+ && pip install --no-cache-dir -r tagging-requirements.txt
+
+RUN useradd -m appuser \
+ && mkdir -p /models/hf \
+ && chown -R appuser:appuser /models
+COPY --chown=appuser:appuser boto3_tools.py utility.py settings.py ./
+COPY --chown=appuser:appuser database ./database
+COPY --chown=appuser:appuser tagging ./tagging
+USER appuser
+
+CMD ["python", "-m", "tagging.worker"]

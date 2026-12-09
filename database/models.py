@@ -1,7 +1,10 @@
-from sqlalchemy.orm import declarative_base, Mapped, mapped_column
-from sqlalchemy import DateTime, func, ForeignKey
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import DateTime, ForeignKey, Index, String, func, text
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.orm import Mapped, declarative_base, mapped_column
 
 Base = declarative_base()
 
@@ -44,6 +47,22 @@ class MusiqlRepository(Base):
         nullable=False,
     )
     external_uri: Mapped[str] = mapped_column(nullable=True)
+    # Deferred: ~2.5 KB TOASTed JSONB that only the tagger and tag filters read.
+    # Whole-row selects skip it; select MusiqlRepository.tags explicitly to load it.
+    tags: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True, deferred=True
+    )
+
+
+class TrackEmbeddings(Base):
+    __tablename__ = "track_embeddings"
+
+    uri: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("music_repository.uri", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    embedding: Mapped[list[float]] = mapped_column(Vector(512), nullable=False)
 
 
 class RecordArtistAssociation(Base):
@@ -134,5 +153,34 @@ class UploadJobs(Base):
     )
     name: Mapped[str] = mapped_column(nullable=True)
     association: Mapped[str] = mapped_column(nullable=True)
-    err_msg: Mapped[Optional[str]] = mapped_column(nullable=True)
+    err_msg: Mapped[str | None] = mapped_column(nullable=True)
     retry: Mapped[bool] = mapped_column(nullable=False, server_default="false")
+
+
+class NLSearchLog(Base):
+    __tablename__ = "nl_search_log"
+    __table_args__ = (
+        Index("ix_nl_search_log_user_created", "user_id", text("created_at DESC")),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[str] = mapped_column(nullable=False, unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.uri", ondelete="CASCADE"), nullable=False, index=True
+    )
+    query: Mapped[str] = mapped_column(nullable=False)
+    trigger: Mapped[str] = mapped_column(nullable=False)
+    status: Mapped[str] = mapped_column(nullable=False)
+    error_code: Mapped[str | None] = mapped_column(nullable=True)
+    reason: Mapped[str | None] = mapped_column(nullable=True)
+    result_uris: Mapped[list[str]] = mapped_column(
+        ARRAY(String), nullable=False, server_default="{}"
+    )
+    rejected: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    trace: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    llm_calls: Mapped[int | None] = mapped_column(nullable=True)
+    elapsed_ms: Mapped[int] = mapped_column(nullable=False)
+    model: Mapped[str] = mapped_column(nullable=False)
+    prompt_version: Mapped[str] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )

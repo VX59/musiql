@@ -1,0 +1,18 @@
+FROM node:22-slim AS build
+WORKDIR /app
+COPY musiql-desktop/package.json ./
+RUN npm install --ignore-scripts
+COPY musiql-desktop/ ./
+RUN npm run build
+
+FROM nginx:alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+
+# Replace the <!-- __ENV__ --> placeholder with a script that loads runtime config
+RUN sed -i 's|<!-- __ENV__ -->|<script src="/env.js"></script>|' /usr/share/nginx/html/index.html
+
+
+# Template (not a static conf) so ${API_UPSTREAM} is substituted at startup
+COPY default.conf.template /etc/nginx/templates/default.conf.template
+
+EXPOSE 80

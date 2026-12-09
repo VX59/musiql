@@ -1,9 +1,10 @@
 import os
-import random
-import networkx as nx
 import pickle
-from typing import Optional, List
+import random
 from functools import lru_cache
+
+import networkx as nx
+
 from boto3_tools import S3, get_S3
 from utility import timer_log
 
@@ -12,7 +13,7 @@ class GraphAMP:
     def __init__(self, model_uri):
         self.model: nx.DiGraph = get_model(model_uri)
 
-    def sample(self, uri: Optional[str]):
+    def sample(self, uri: str | None):
         if uri is None:
             return random.choice(list(self.model.nodes))
 
@@ -26,7 +27,7 @@ class GraphAMP:
 
         return next_model_state
 
-    def preempt(self, uri: Optional[str], n: int = 20) -> List[str]:
+    def preempt(self, uri: str | None, n: int = 20) -> list[str]:
         samples = []
         for _ in range(n):
             uri = self.sample(uri)

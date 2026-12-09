@@ -1,10 +1,9 @@
 from datetime import datetime, timedelta, timezone
-from fastapi import Header
-from jose import jwt
-from settings import get_settings
-from jose import JWTError
-from fastapi import HTTPException
 
+from fastapi import Header, HTTPException
+from jose import JWTError, jwt
+
+from settings import get_settings
 
 ALGORITHM = "HS256"
 

@@ -1,13 +1,15 @@
+import base64
+import json
 import secrets
 from enum import Enum
-import base64
+from time import perf_counter
+
 import requests
-import json
 from fastapi import HTTPException, status
+from loguru import logger
+
 from boto3_tools import S3, get_S3
 from settings import Settings, get_settings
-from time import perf_counter
-from loguru import logger
 
 
 def make_uri():

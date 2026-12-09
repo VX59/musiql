@@ -1,23 +1,26 @@
-FROM node:20-alpine AS frontend-build
-WORKDIR /app
-COPY musiql-desktop/package.json ./
-RUN npm install --ignore-scripts
-COPY musiql-desktop/ ./
-RUN npm run build
+FROM python:3.10-alpine
+ENV PYTHONBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH=/app
 
-FROM public.ecr.aws/lambda/python:3.10
-WORKDIR /var/task
-ENV PYTHONPATH=/var/task
+WORKDIR /app
+
+RUN apk add --no-cache gcc musl-dev libffi-dev openssl-dev
+
 COPY requirements.txt .
-RUN pip install --upgrade pip
-RUN pip install -r requirements.txt
-COPY boto3_tools.py ./boto3_tools.py
-COPY utility.py ./utility.py
-COPY settings.py ./settings.py
-COPY authtoken_api.py ./authtoken_api.py
+RUN pip install --no-cache-dir --upgrade pip
+RUN pip install --no-cache-dir -r requirements.txt uvicorn[standard]
+COPY boto3_tools.py utility.py settings.py authtoken_api.py ./
 
 COPY database ./database
 COPY musiql ./musiql
 COPY musiql_api ./musiql_api
-COPY --from=frontend-build /app/dist ./musiql-desktop/dist
-CMD ["musiql.handler.handler"]
+COPY nl_search ./nl_search
+# nl_search/tag_args.py imports tagging.labels (plain Python); not the torch tagger.
+COPY tagging/__init__.py tagging/labels.py ./tagging/
+
+RUN adduser -D appuser
+USER appuser
+
+EXPOSE 8000
+CMD ["uvicorn", "musiql.server:app", "--host", "0.0.0.0", "--port", "8000"]

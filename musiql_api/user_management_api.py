@@ -1,14 +1,16 @@
-from fastapi import APIRouter, HTTPException, status, Depends
-from database.db import get_session
+import hashlib
+from enum import Enum
+
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy.orm import sessionmaker
 from sqlalchemy.future import select
-import hashlib
-from database.models import Users, Models
-from utility import make_uri
+from sqlalchemy.orm import sessionmaker
+
 from authtoken_api import create_token, get_current_user
-from enum import Enum
+from database.db import get_session
+from database.models import Models, Users
+from utility import make_uri
 
 user_management_router = APIRouter()
 
@@ -58,7 +60,6 @@ async def user_login(
 async def create_user(
     payload: CreateUserPayload,
     session_maker: sessionmaker = Depends(get_session),
-    user_id=Depends(get_current_user),
 ):
     uri = f"{payload.username}-{make_uri()}"
 

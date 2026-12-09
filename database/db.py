@@ -1,9 +1,10 @@
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from functools import lru_cache
 
-from settings import get_settings, Settings
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import NullPool
+
+from settings import Settings, get_settings
 
 
 @lru_cache
