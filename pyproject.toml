@@ -44,3 +44,8 @@ package = true
 
 [tool.setuptools.packages.find]
 where = ["."]
+
+[tool.ruff]
+# Submodules are separate repos with their own pre-commit hooks; linting them
+# from here classifies imports differently and causes endless "fix imports" churn.
+extend-exclude = ["recommendation-models", "musiql-desktop", "internal_tools", "musiql-terraform-aws-iac"]
