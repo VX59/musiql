@@ -18,9 +18,10 @@ from functools import lru_cache
 import librosa
 import numpy as np
 import torch
+from musiql_kg import KnowledgeGraph
 from transformers import ClapModel, ClapProcessor
 
-from tagging.labels import CLAP_MODEL, MIN_LOGIT_SCALE, SOUND_LABELS, parse_sound_labels
+from tagging.labels import CLAP_MODEL, MIN_LOGIT_SCALE, sound_vocabulary
 
 CLAP_SR = 48000
 CHUNK_SECONDS = 10
@@ -81,16 +82,20 @@ def embed_audio(y: np.ndarray) -> np.ndarray:
 
 @lru_cache(maxsize=4)
 @torch.inference_mode()
-def embed_labels(text: str = SOUND_LABELS) -> dict[str, tuple[list[str], np.ndarray]]:
-    """Embed SOUND_LABELS-format text: {category: (labels, matrix)}.
+def embed_labels(
+    kg: KnowledgeGraph | None = None,
+) -> dict[str, tuple[list[str], np.ndarray]]:
+    """Embed the sound vocabulary: {category: (stored values, matrix)}.
 
-    Row i of `matrix` (shape (len(labels), 512)) is the unit-length embedding of labels[i],
-    averaged over the category's templates. Cached per text; do not mutate the result.
+    Row i of `matrix` (shape (len(labels), 512)) is the unit-length embedding of the i-th
+    concept's clap text, averaged over the category's templates. `kg` defaults to the
+    bundled knowledge graph; pass `musiql_kg.load(path)` to try edited graphs. Cached per
+    graph; do not mutate the result.
     """
     model, processor = load_model()
     out = {}
-    for name, templates, labels in parse_sound_labels(text):
-        prompts = [t.format(label) for label in labels for t in templates]
+    for name, templates, labels, texts in sound_vocabulary(kg):
+        prompts = [t.format(text) for text in texts for t in templates]
         inputs = processor(text=prompts, return_tensors="pt", padding=True)
         emb = torch.nn.functional.normalize(model.get_text_features(**inputs), dim=-1)
         emb = emb.view(len(labels), len(templates), -1).mean(1)

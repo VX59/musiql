@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 import requests
+from musiql_kg import KnowledgeGraph
 
-from tagging.labels import LYRIC_LABELS, parse_lyric_labels
+from tagging.labels import lyric_vocabulary
 
 LRCLIB = "https://lrclib.net/api"
 LRCLIB_HEADERS = {"User-Agent": "musiql-tagger"}
@@ -115,14 +116,14 @@ def lyric_schema(categories: list[tuple[str, int, list[str]]]) -> dict:
 
 
 def lyric_tags(
-    text: str, llm_api_url: str, llm_model: str, labels: str = LYRIC_LABELS
+    text: str, llm_api_url: str, llm_model: str, kg: KnowledgeGraph | None = None
 ) -> dict[str, list[str]]:
     """Ask the llama.cpp server to tag lyrics; returns {category: [label, ...]}.
 
     Results are deduplicated, limited to the vocabulary and to each category's max.
     Raises LLMError on any HTTP, network or parse failure.
     """
-    categories = parse_lyric_labels(labels)
+    categories = lyric_vocabulary(kg)
     payload = {
         "model": llm_model,
         "messages": [

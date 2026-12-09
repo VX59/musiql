@@ -1,6 +1,6 @@
 """Re-score sound tags from stored CLAP embeddings, without downloading any audio.
 
-Run after editing SOUND_LABELS (and bumping LABELS_VERSION):
+Run after a musiql-kg change that bumped labels_version (musiql-kg/README.md):
 
     python -m tagging.rescore [--dry-run]
 

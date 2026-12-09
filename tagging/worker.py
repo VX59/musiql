@@ -47,8 +47,7 @@ from tagging.labels import (
     CLAP_MODEL,
     LABELS_VERSION,
     LOGIT_SCALE,
-    LYRIC_LABELS,
-    parse_lyric_labels,
+    lyric_vocabulary,
     round_scores,
     select_labels,
 )
@@ -57,7 +56,7 @@ from tagging.lyrics import LLMError, LyricsResult, find_lyrics, lyric_tags
 TAGS_VERSION = 1
 MAX_ATTEMPTS = 3
 MAX_ERROR_CHARS = 500
-LYRIC_KEYS = [name for name, _, _ in parse_lyric_labels(LYRIC_LABELS)]
+LYRIC_KEYS = [name for name, _, _ in lyric_vocabulary()]
 AUDIO_EXTENSIONS = (
     ".wav",
     ".mp3",

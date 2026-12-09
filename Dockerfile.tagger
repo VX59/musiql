@@ -14,6 +14,10 @@ RUN apt-get update \
 COPY tagging/requirements.txt ./tagging-requirements.txt
 RUN pip install --no-cache-dir --upgrade pip \
  && pip install --no-cache-dir -r tagging-requirements.txt
+# musiql-kg (submodule): the tag vocabulary SDK, pure Python + PyYAML.
+COPY musiql-kg/pyproject.toml musiql-kg/README.md /tmp/musiql-kg/
+COPY musiql-kg/musiql_kg /tmp/musiql-kg/musiql_kg
+RUN pip install --no-cache-dir /tmp/musiql-kg && rm -rf /tmp/musiql-kg
 
 RUN useradd -m appuser \
  && mkdir -p /models/hf \

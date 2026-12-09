@@ -1,14 +1,17 @@
-"""Label vocabulary for the audio tagging worker, and the rule that turns raw scores into tags.
+"""The tag vocabulary as the tagger needs it, and the rule that turns raw scores into tags.
 
-Plain data and pure Python only, so it can be imported without torch or an LLM client.
-Bump LABELS_VERSION whenever SOUND_LABELS or LYRIC_LABELS change; `python -m tagging.rescore`
-then rewrites the sound tags from the stored embeddings.
+The vocabulary itself (categories, labels, CLAP templates, labels_version) lives in the
+musiql-kg knowledge graph; see musiql-kg/README.md for how to change it and when a
+change needs `python -m tagging.rescore`. Pure Python only, so it can be imported
+without torch or an LLM client.
 """
 
 import math
-import re
 
-LABELS_VERSION = 1
+from musiql_kg import KnowledgeGraph, load
+
+# Bumped in musiql-kg's meta.yaml whenever stored values or scoring inputs change.
+LABELS_VERSION = load().labels_version
 
 CLAP_MODEL = "laion/larger_clap_music_and_speech"
 
@@ -27,59 +30,36 @@ RELATIVE_CUTOFF = 0.7
 # from the rounded scores, so the stored scores reproduce the stored labels exactly.
 SCORE_DECIMALS = 4
 
-# One category per line: "name: template | template: label, label, ...".
-# Each label is scored against every template and the text embeddings averaged.
-SOUND_LABELS = """\
-style: {} music | a {} song: trap, drill, street rap, boom bap hip hop, melodic rap, cloud rap, lo-fi hip hop, R&B, neo soul, pop, indie pop, indie rock, classic rock, hard rock, alternative rock, funk rock, punk rock, metal, house, dubstep, synthwave, jazz, funk, folk, country, video game soundtrack, chiptune, orchestral film score
-era: music that sounds like the {} | a song from the {}: 1960s, 1970s, 1980s, 1990s, 2000s, 2010s, 2020s
-vocals: {} | a song with {}: hip hop rapping, aggressive shouted rapping, fast rapping, melodic auto-tuned rapping, rock singing, pop singing, soulful R&B singing, falsetto singing, a choir, spoken word
-mood: a {} song | music that sounds {}: dark, menacing, aggressive, angry, sad, melancholic, nostalgic, chill, dreamy, happy, uplifting, playful, epic, triumphant, romantic, eerie, tense, confident
-energy: {} music | a song with {}: very calm, laid back, moderate energy, high energy, extremely intense
-instruments: music featuring {} | a song with {}: piano, electric piano, organ, electric guitar, distorted guitar, acoustic guitar, bass guitar, synthesizer, synth pads, strings, brass horns, saxophone, flute, bells, 8-bit chiptune sounds
-drums: music with {} | a beat with {}: heavy 808 bass, rapid trap hi-hats, boom bap drums, live rock drums, a drum machine, breakbeat drums, ambient music without any drums
-production: {} production | a {} recording: lo-fi, polished, raw, atmospheric, minimal, sample-based, live band"""
 
-# One category per line: "name (max labels): label, label, ...".
-LYRIC_LABELS = """\
-themes (3): money, flexing wealth, love, heartbreak, sex, partying, drugs, violence, street life, struggle, loyalty, betrayal, success, ambition, freedom, escapism, nostalgia, faith, family, death, mental health, self-confidence
-sentiment (1): positive, negative, mixed, neutral
-lyric_style (2): storytelling, braggadocio, introspective, conversational, romantic, angry, celebratory, abstract"""
+def sound_vocabulary(
+    kg: KnowledgeGraph | None = None,
+) -> list[tuple[str, list[str], list[str], list[str]]]:
+    """[(category, templates, stored values, clap texts)] for every sound category.
 
-
-def parse_sound_labels(text: str) -> list[tuple[str, list[str], list[str]]]:
-    """Return [(name, templates, labels)] for each non-blank line of SOUND_LABELS-format text."""
-    categories = []
-    for line in filter(str.strip, text.splitlines()):
-        parts = [part.strip() for part in line.split(":", 2)]
-        if len(parts) != 3:
-            raise ValueError(
-                f"labels line {line!r} should look like 'name: template | template: label, label'"
-            )
-        name, templates, labels = parts
-        categories.append(
-            (
-                name,
-                [t.strip() for t in templates.split("|")],
-                [label.strip() for label in labels.split(",")],
-            )
+    Scores are keyed by stored value; CLAP embeds each clap text in every template.
+    Abstract concepts are never scored, so they are left out.
+    """
+    kg = kg or load()
+    return [
+        (
+            cat.name,
+            list(cat.clap_templates),
+            [k.stored for k in cat.concepts if k.scored],
+            [k.clap_text for k in cat.concepts if k.scored],
         )
-    return categories
+        for cat in kg.sound_categories()
+    ]
 
 
-def parse_lyric_labels(text: str) -> list[tuple[str, int, list[str]]]:
-    """Return [(name, max_items, options)] for each non-blank line of LYRIC_LABELS-format text."""
-    categories = []
-    for line in filter(str.strip, text.splitlines()):
-        match = re.match(r"\s*(\w+)\s*\((\d+)\)\s*:(.*)", line)
-        if not match:
-            raise ValueError(
-                f"lyric labels line {line!r} should look like 'name (max): label, label'"
-            )
-        name, most, labels = match.groups()
-        categories.append(
-            (name, int(most), [label.strip() for label in labels.split(",")])
-        )
-    return categories
+def lyric_vocabulary(
+    kg: KnowledgeGraph | None = None,
+) -> list[tuple[str, int, list[str]]]:
+    """[(category, max labels, stored values)] for every lyric category."""
+    kg = kg or load()
+    return [
+        (cat.name, cat.max_labels, [k.stored for k in cat.concepts if k.scored])
+        for cat in kg.lyric_categories()
+    ]
 
 
 def shares(

@@ -1,32 +1,29 @@
-"""Tag argument types for the nl-search tools, generated from `tagging/labels.py`.
+"""Tag argument types for the nl-search tools, generated from the musiql-kg knowledge graph.
 
 Each tag category becomes one tool argument typed as `list[Literal[...]] | None`, so the
 JSON schema the LLM sees is an enum array and llama.cpp's grammar keeps the model from
-sending a label that doesn't exist. When `tagging/labels.py` changes, these follow.
+sending a label that doesn't exist. When the graph's vocabulary changes, these follow.
 
 Labels within a category are OR'd; how categories combine is up to each tool
 (search_by_tags: `require`). List lengths are capped (`maxItems`, enforced by the
 llama.cpp grammar) because the 4B model otherwise fills every slot it is offered.
-`tagging.labels` is plain Python, so importing this module pulls in no torch.
+`musiql_kg` is plain Python, so importing this module pulls in no torch.
 """
 
 from typing import Annotated, Literal
 
+from musiql_kg import load
 from pydantic import Field
 
-from tagging.labels import (
-    LYRIC_LABELS,
-    SOUND_LABELS,
-    parse_lyric_labels,
-    parse_sound_labels,
-)
+_kg = load()
 
-# {category: [label, ...]} in labels.py order.
+# {category: [label, ...]} in graph file order. Abstract concepts ("hip hop") are not
+# offered yet; tools pass labels straight to SQL, which matches while label == stored.
 SOUND_CATEGORIES: dict[str, list[str]] = {
-    name: labels for name, _, labels in parse_sound_labels(SOUND_LABELS)
+    c.name: _kg.labels(c.name) for c in _kg.sound_categories()
 }
 LYRIC_CATEGORIES: dict[str, list[str]] = {
-    name: labels for name, _, labels in parse_lyric_labels(LYRIC_LABELS)
+    c.name: _kg.labels(c.name) for c in _kg.lyric_categories()
 }
 
 # Every category, sound first, in a fixed order.
