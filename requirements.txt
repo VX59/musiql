@@ -212,6 +212,8 @@ packaging==26.3
     #   langchain-core
     #   langsmith
     #   matplotlib
+pgvector==0.5.1
+    # via musiql
 pillow==12.3.0 ; python_full_version < '3.11'
     # via matplotlib
 pillow==13.0.0 ; python_full_version >= '3.11'

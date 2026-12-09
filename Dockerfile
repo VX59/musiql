@@ -16,6 +16,8 @@ COPY database ./database
 COPY musiql ./musiql
 COPY musiql_api ./musiql_api
 COPY nl_search ./nl_search
+# nl_search/tag_args.py imports tagging.labels (plain Python); not the torch tagger.
+COPY tagging/__init__.py tagging/labels.py ./tagging/
 
 RUN adduser -D appuser
 USER appuser

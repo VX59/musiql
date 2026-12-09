@@ -23,6 +23,7 @@ dependencies = [
     "matplotlib>=3.10.8",
     "networkx>=3.4.2",
     "numpy==2.2.6",
+    "pgvector>=0.5.1",
     "psycopg2-binary>=2.9.11",
     "pydantic-settings>=2.13.1",
     "python-jose[cryptography]>=3.5.0",
@@ -43,3 +44,8 @@ package = true
 
 [tool.setuptools.packages.find]
 where = ["."]
+
+[tool.ruff]
+# Submodules are separate repos with their own pre-commit hooks; linting them
+# from here classifies imports differently and causes endless "fix imports" churn.
+extend-exclude = ["recommendation-models", "musiql-desktop", "internal_tools", "musiql-terraform-aws-iac"]

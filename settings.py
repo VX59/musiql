@@ -25,8 +25,10 @@ class Settings(BaseSettings):
     llm_api_url: str
     llm_model: str = "qwen3-4b"
 
+    tagger_poll_seconds: int = 30
+
     nl_search_enabled: bool = True
-    nl_route_min_words: int = 5
+    nl_route_min_words: int = 4
     nl_route_prefixes: list[str] = [
         "play",
         "queue",
@@ -46,11 +48,16 @@ class Settings(BaseSettings):
         "anything",
     ]
     exact_search_limit: int = 100
+    like_limit: int = 25
     nl_search_concurrency: int = 1
     nl_search_max_steps: int = 10
     nl_search_timeout_s: float = 150
     nl_search_max_songs: int = 10
     nl_search_tool_row_limit: int = 15
+    # llama-server's -c, and the generation cap per model call. Old tool results
+    # are trimmed so prompt + generation fits (nl_search/agent.py).
+    llm_context_tokens: int = 8192
+    llm_max_tokens: int = 512
     nl_search_queue_max: int = 20
 
     env: str

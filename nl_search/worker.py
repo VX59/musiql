@@ -137,9 +137,13 @@ async def handle_job(msg: dict, semaphore: asyncio.Semaphore) -> None:
         access_level=msg["access_level"],
         query=msg["query"],
         trigger=msg.get("trigger", "explicit"),
+        scope=msg.get("scope", "all"),
         session_maker=get_session(),
         emit=lambda event, data: _emit(job_q, job_id, event, data),
     )
+    if ctx.scope != "all":
+        # nl_search_log has no scope column; the trace carries it.
+        ctx.trace.append({"step": "scope", "scope": ctx.scope})
 
     # The watcher runs while the job waits on the semaphore too, so queued jobs can be cancelled.
     job = asyncio.create_task(_run(ctx, cancel_ev, semaphore), name=f"nl-run-{job_id}")

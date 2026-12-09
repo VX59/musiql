@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import DateTime, ForeignKey, Index, String, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, declarative_base, mapped_column
@@ -46,7 +47,22 @@ class MusiqlRepository(Base):
         nullable=False,
     )
     external_uri: Mapped[str] = mapped_column(nullable=True)
-    tags: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    # Deferred: ~2.5 KB TOASTed JSONB that only the tagger and tag filters read.
+    # Whole-row selects skip it; select MusiqlRepository.tags explicitly to load it.
+    tags: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True, deferred=True
+    )
+
+
+class TrackEmbeddings(Base):
+    __tablename__ = "track_embeddings"
+
+    uri: Mapped[str] = mapped_column(
+        String,
+        ForeignKey("music_repository.uri", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    embedding: Mapped[list[float]] = mapped_column(Vector(512), nullable=False)
 
 
 class RecordArtistAssociation(Base):

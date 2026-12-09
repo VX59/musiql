@@ -16,9 +16,11 @@ Background on how we got here, including the models that were tried and rejected
 - It runs on CPU only and does not need the GPU node.
 - Changing the label vocabulary later must not mean downloading and processing every track's audio again.
 - Tags are stored in a form that nl-search tools can filter with plain SQL.
+- "More like this": given a track, a backend function returns the tracks that sound closest to it, for the search agent to use ([§10](#10-nearest-neighbour-search-similar_tracks)).
 
 **Non-goals (for now)**
-- "Sounds like" vector search. This doc stores the embedding that makes it possible, but the search tool comes later.
+- **nl-search integration.** The `search_by_tags` and `search_similar` tools, the prompt update and the tag index come in a separate PR: [nl-search-tags.md](nl-search-tags.md).
+- Text-to-sound search ("eerie bells over hard drums", a `search_by_sound` tool). It needs the CLAP text encoder inside the nl-search worker, so it is deferred beyond the nl-search PR ([nl-search-tags.md §8](nl-search-tags.md#8-later)). The track-to-track backend function is in scope ([§10](#10-nearest-neighbour-search-similar_tracks)); the agent tool that calls it is in the nl-search PR.
 - A synchronous HTTP tagging API. Nothing needs tags back within a request.
 - Retagging when a model improves. That is a deliberate, manual backfill ([§7](#7-changing-labels-without-reprocessing-audio)).
 
@@ -157,15 +159,25 @@ The worker stores **raw scores and the embedding, not just the final labels**. T
 - **`labels`** holds the final tags after the relative cutoff (keep labels with a share of at least 0.7 × the top share). This is the only part search reads. A GIN index on `tags -> 'labels'` lets nl-search filter with `tags -> 'labels' -> 'style' ? 'trap'`.
 - **`sound.scores`** holds every label's raw cosine score. Thresholds can be recomputed from these without touching the audio.
 - **`lyrics.status`** is one of `found`, `instrumental`, `not_found` or `llm_failed`.
-- **The embedding** does not go in the JSON. It goes in its own column (below).
+- **The embedding** does not go in the JSON. It goes in its own table (below).
 
-**Schema additions**, in a new migration alongside your `9407394fd6e4_tags`:
+**Schema addition:** a new table, `track_embeddings`, in a new migration after your `9407394fd6e4_tags`:
 
-| Column | Type | Why |
-|---|---|---|
-| `clap_embedding` | `REAL[]` (512) | Re-scoring new labels without the audio ([§7](#7-changing-labels-without-reprocessing-audio)), and later "sounds like" search. It can become a pgvector `vector(512)` when that search is built. |
-| `lyrics` | `TEXT`, nullable | Retagging lyrics without calling LRCLIB again. |
-| GIN index on `(tags -> 'labels')` | index | Fast tag filters for nl-search. |
+```
+track_embeddings
+  uri        TEXT PRIMARY KEY  REFERENCES music_repository (uri) ON DELETE CASCADE
+  embedding  vector(512)       -- the track's CLAP vector, normalised to length 1
+```
+
+- **One row per track:** `uri → embedding`. The worker writes it in the same transaction as `tags`.
+- **Why a separate table:** `music_repository` is read on every search and playback, and doesn't need to carry ~2 KB of vector per row that it rarely uses.
+- **What it's used for:** re-scoring new labels without the audio ([§7](#7-changing-labels-without-reprocessing-audio)), and nearest-neighbour search ([§10](#10-nearest-neighbour-search-similar_tracks)).
+- **Which model made it:** the embedding only means something for the CLAP model that produced it. That model is recorded in each track's `tags -> 'sound' -> 'model'`. Switching CLAP models means re-embedding every track (a full backfill).
+- **pgvector is needed in this PR.** Your Postgres (`postgres:16`) doesn't have the extension yet. Switch the image to `pgvector/pgvector:pg16`: it is the same Postgres 16 with the extension added, so the existing data directory works unchanged. The migration then runs `CREATE EXTENSION IF NOT EXISTS vector` before creating the table.
+- **Normalised vectors.** The worker averages the 10 s chunk vectors and re-normalises the result to length 1 before writing it. With unit vectors, cosine, Euclidean and inner-product distance all give the same ranking; we use cosine (`<=>`) because it is what CLAP was trained with.
+- **SQLAlchemy:** the `pgvector` Python package provides `Vector(512)` for the model in `database/models.py`.
+
+Lyrics text is **not** stored, only the tags derived from it. The GIN index on `tags -> 'labels'` belongs to the nl-search PR.
 
 **Failures.**
 - If a step fails, the worker writes `{"status": "failed", "error": "...", "attempts": n}` to `tags`, and the row stops matching `tags IS NULL`.
@@ -195,10 +207,10 @@ The label sets live in `tagging/labels.py` as plain data, using the line format 
 Tagging runs once per track, but the vocabulary will change. Because the embedding is stored, changing the **sound** labels is cheap:
 
 1. Edit the label sets and bump `LABELS_VERSION`.
-2. Run `python -m tagging.rescore`. It embeds the new label text once, then for every track takes `clap_embedding @ label_embeddings` and rewrites `sound.scores` and `labels`.
+2. Run `python -m tagging.rescore`. It embeds the new label text once, then for every track compares its stored `track_embeddings.embedding` with the label embeddings, and rewrites `sound.scores` and `labels`.
 3. There is no audio download and no CLAP audio pass. For 897 tracks this takes seconds.
 
-Changing the **lyric** labels needs another LLM pass per track over the stored `lyrics`, which is still no audio and no LRCLIB. Only switching the **CLAP model** requires reprocessing audio, and that is a deliberate full backfill.
+Changing the **lyric** labels needs the lyrics again. Lyrics aren't stored, so that means another LRCLIB lookup and LLM pass per track, but still no audio. Only switching the **CLAP model** requires reprocessing audio, and that is a deliberate full backfill.
 
 ---
 
@@ -210,7 +222,7 @@ The two copies of the scoring code will drift. Once the `tagging/` package exist
 
 ---
 
-## 9. Configuration
+## 9. Configuration and deployment
 
 | Var | Purpose |
 |---|---|
@@ -221,21 +233,67 @@ The two copies of the scoring code will drift. Once the `tagging/` package exist
 
 LRCLIB needs no key. The worker sends only title, first artist, album and duration, with the User-Agent `musiql-tagger`.
 
----
-
-## 10. Build order
-
-1. Migration: add `clap_embedding`, `lyrics`, and the GIN index on `tags -> 'labels'`.
-2. `tagging/` package, moving the logic from the ComfyUI prototype: `clap.py`, `lyrics.py`, `labels.py`, `worker.py` (claim loop), `rescore.py`.
-3. `Dockerfile.tagger` (CPU torch), deployed as its own container.
-4. Backfill: start the worker and let it work through the 897 untagged tracks, oldest first (about 75 min). The scraper can be stopped or running; anything it records meanwhile queues behind the backlog.
-5. nl-search tool `search_by_tags`, filtering on `tags -> 'labels'`. Also update its system prompt, which currently says the data has no mood, genre or lyrics information.
-6. Later: `search_by_sound`, text-to-audio similarity against `clap_embedding`.
+**Deployment.** The tagger is built as a Docker image (`Dockerfile.tagger`) and runs in the k3s cluster:
+- **A `Deployment` with `replicas: 1`.** One worker is enough ([§3](#3-throughput)), and restarts are safe because an untagged row is simply claimed again.
+- **Env** comes from the same secret as the API and scraper.
+- **A small PVC** mounted at `HF_HOME`, so the CLAP model is downloaded once and not on every pod restart.
+- **Any CPU node will do.** There's no GPU request, so it doesn't need the GPU node.
+- It needs network access to Postgres, Garage, the llama.cpp service and lrclib.net.
 
 ---
 
-## 11. Open questions
+## 10. Nearest-neighbour search: `similar_tracks()`
 
-1. **Deployment target.** It could be a plain Docker container or a k3s deployment. Either works. The worker only needs DB, S3 and LLM access, and any CPU node will do.
-2. **Storing lyrics.** Keeping the lyrics text makes retagging cheap. It is a self-hosted personal library, but decide whether full lyrics should sit in the DB, or only the tags derived from them.
-3. **Tag confidence for search.** Should nl-search treat the second label in a category (e.g. `"street rap"` after `"cloud rap"`) as equal to the first, or rank by score? Storing scores leaves both options open.
+Given a track, find the tracks whose CLAP embeddings are closest to it: "more like this". This is **not** a public API route. Users don't call it directly; the nl-search agent does, through a tool. This PR builds the backend function. The nl-search PR wraps it as a tool.
+
+**Where:** `database/similarity.py`. It holds plain SQL and has no torch or CLAP imports, so the API process can import it without pulling in the tagger's dependencies.
+
+```python
+async def similar_tracks(session, uri: str, limit: int = 10) -> list[tuple[str, float]]:
+    """Nearest tracks to `uri` by cosine distance, nearest first, excluding `uri` itself.
+    Returns [] if `uri` has no embedding yet (not tagged)."""
+```
+
+**Query.** The source vector never leaves the database, so the caller needs no CLAP model and no vector handling in Python:
+
+```sql
+SELECT e.uri, e.embedding <=> src.embedding AS distance
+FROM track_embeddings e
+CROSS JOIN (SELECT embedding FROM track_embeddings WHERE uri = :uri) src
+WHERE e.uri <> :uri
+ORDER BY distance
+LIMIT :limit;
+```
+
+It returns only `(uri, distance)` pairs. The tool layer adds titles, artists and albums with the existing `_hydrate()` in `nl_search/tools.py`, the same way the other search tools do.
+
+**The tool (nl-search PR, [nl-search-tags.md §5](nl-search-tags.md#5-search_similar)):** a `search_similar` tool in `nl_search/tools.py`. The agent first resolves "Tek It by Cafuné" to a URI with the existing track search, then calls `search_similar(seed_uris=[uri])`. It takes up to five seeds and searches from their average embedding, so `similar_tracks()` grows a multi-seed signature there. It can combine the result with tag filters, e.g. "like Tek It but upbeat" means nearest neighbours filtered on `energy`. If the track isn't tagged yet, the tool says so instead of returning nothing.
+
+**Notes:**
+- **Cosine distance** (`<=>`): 0 means identical direction, 1 unrelated, 2 opposite. Treat it as a ranking, not a fixed similarity threshold.
+- **No index needed yet.** At ~900 rows the exact scan takes a few milliseconds. When the library grows into the tens of thousands, add `CREATE INDEX ON track_embeddings USING hnsw (embedding vector_cosine_ops)`. The opclass must match the operator: a `vector_l2_ops` index would be silently ignored by a `<=>` query.
+- **One CLAP model at a time.** Distances only mean something between embeddings from the same model. Since a model switch is a full backfill (§7), all rows always share one model.
+
+---
+
+## 11. Build order
+
+1. Postgres image: switch to `pgvector/pgvector:pg16` in k3s.
+2. Migration: `CREATE EXTENSION vector`, then create `track_embeddings` (`uri → vector(512)`).
+3. `tagging/` package, moving the logic from the ComfyUI prototype: `clap.py`, `lyrics.py`, `labels.py`, `worker.py` (claim loop), `rescore.py`.
+4. `Dockerfile.tagger` (CPU torch), deployed to k3s ([§9](#9-configuration-and-deployment)).
+5. `database/similarity.py:similar_tracks()` ([§10](#10-nearest-neighbour-search-similar_tracks)). It can merge before the backfill finishes; untagged tracks just return no neighbours.
+6. Backfill: start the worker and let it work through the 897 untagged tracks, oldest first (about 75 min). The scraper can be stopped or running; anything it records meanwhile queues behind the backlog.
+
+**Separate PR:** the nl-search integration, designed in [nl-search-tags.md](nl-search-tags.md). That covers the GIN index on `tags -> 'labels'`, a `search_by_tags` tool, a multi-seed `search_similar` tool wrapping `similar_tracks()`, and updating the system prompt, which currently says the data has no mood, genre or lyrics information. Text-to-sound search (a `search_by_sound` tool, CLAP text encoder plus the same `<=>` query as [§10](#10-nearest-neighbour-search-similar_tracks)) is deferred ([nl-search-tags.md §8](nl-search-tags.md#8-later)).
+
+---
+
+## 12. Decisions
+
+1. **Deployment:** a Docker image, deployed to the k3s cluster ([§9](#9-configuration-and-deployment)).
+2. **Lyrics text is not stored.** Only the derived tags are kept. Retagging lyrics means looking them up on LRCLIB again.
+3. **Raw scores are stored** in `sound.scores`, next to the final `labels`. Thresholds and ranking can change later without reprocessing.
+4. **nl-search integration is a separate PR.** pgvector and the `similar_tracks()` backend function are in this one. Nearest-neighbour search is not exposed as a public API route; only the search agent uses it.
+5. **Embeddings live in their own table**, `track_embeddings` (`uri → embedding`), not on `music_repository`.
+6. **Cosine distance** (`<=>`) for nearest neighbours, over embeddings normalised to length 1.
