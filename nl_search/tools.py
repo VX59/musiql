@@ -680,7 +680,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         api = await asyncio.to_thread(get_recommendation_api, model_uri)
         note = ""
         start = seed_uri
-        if seed_uri not in api.model:
+        if seed_uri not in api.index:
             note = (
                 "note: seed track is not in your model, sampled from a random start\n"
             )
