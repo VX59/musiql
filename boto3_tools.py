@@ -65,7 +65,7 @@ class S3:
                 raise KeyError(f"Object not found: {object_key}")
             else:
                 logger.exception(f"S3 error: {e}")
-                raise Exception(f"failed to fetch from S3: {e!s}")
+                raise RuntimeError(f"failed to fetch from S3: {e!s}")
 
     def put_object(self, data, key):
         self.s3_client.put_object(Bucket=self.bucket, Key=key, Body=data)

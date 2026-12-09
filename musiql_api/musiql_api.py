@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import binascii
+import json
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -6,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import HTMLResponse, JSONResponse
 from loguru import logger
 from pydantic import BaseModel
-from sqlalchemy import Select, delete, func, or_, update
+from sqlalchemy import Select, and_, delete, func, or_, update
 from sqlalchemy.future import select
 from sqlalchemy.orm import sessionmaker
 
@@ -38,6 +41,8 @@ class AdvancedSearchPayload(BaseModel):
     history_id: int
     search_term: str
     duration_played: float
+    # next_cursor from the previous page of the same search; None for page one.
+    cursor: str | None = None
 
 
 class SkipPayload(BaseModel):
@@ -177,46 +182,51 @@ HISTORY_COMMAND = "/" + QueryLang.history.value
 SEARCH_COMMANDS = {LIKE_COMMAND, FIND_COMMAND, LIBRARY_COMMAND, HISTORY_COMMAND}
 
 
-def parse_search_query(search_term: str, user_id) -> Select | None:
+def _text_match(text: str):
+    """Title, uploader, album or artist contains `text`."""
+    return or_(
+        MusiqlRepository.title.ilike(f"%{text}%"),
+        MusiqlRepository.added_by.ilike(f"%{text}%"),
+        Albums.album_name.ilike(f"%{text}%"),
+        Artists.artist_name.ilike(f"%{text}%"),
+    )
+
+
+def _with_metadata_joins(stmt: Select) -> Select:
+    """Join a statement that already has MusiqlRepository to album and artists."""
+    return (
+        stmt.outerjoin(Albums, MusiqlRepository.album_uri == Albums.uri)
+        .outerjoin(
+            RecordArtistAssociation,
+            MusiqlRepository.uri == RecordArtistAssociation.record_uri,
+        )
+        .outerjoin(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
+    )
+
+
+def parse_search_query(search_term: str, user_id) -> tuple[Select, str | None]:
+    """The matching tracks as distinct (uri, sort_key) rows, unordered.
+
+    Results are listed by sort_key descending, then uri, so a page can resume
+    after its last row (see _page_keys). The artist and album joins are only
+    for filtering; _load_tracks fetches the metadata for a page.
+    """
     words = search_term.split(" ")
-    if words[0].startswith("/"):
-        command = words[0][1:]
-    else:
-        command = None
-    print(command)
-    stmt = None
+    command = words[0][1:] if words[0].startswith("/") else None
+    text = search_term[len(words[0]) :].strip()
 
     match command:
         case QueryLang.library:
-            stmt = (
-                select(MusiqlRepository, Artists, Albums)
-                .select_from(UserLirbary)
-                .outerjoin(
-                    MusiqlRepository, UserLirbary.record_id == MusiqlRepository.uri
-                )
-                .outerjoin(Albums, MusiqlRepository.album_uri == Albums.uri)
-                .outerjoin(
-                    RecordArtistAssociation,
-                    MusiqlRepository.uri == RecordArtistAssociation.record_uri,
-                )
-                .outerjoin(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
-                .order_by(MusiqlRepository.created.desc())
-            ).where(UserLirbary.user_id == user_id)
             # "/library <text>" searches within the library, matching the same
             # columns as the standard search; "/library" alone lists all of it.
-            text = search_term[len(words[0]) :].strip()
-            if text:
-                stmt = stmt.where(
-                    or_(
-                        MusiqlRepository.title.ilike(f"%{text}%"),
-                        MusiqlRepository.added_by.ilike(f"%{text}%"),
-                        Albums.album_name.ilike(f"%{text}%"),
-                        Artists.artist_name.ilike(f"%{text}%"),
-                    )
-                )
+            stmt = _with_metadata_joins(
+                select(MusiqlRepository.uri, MusiqlRepository.created.label("sort_key"))
+                .select_from(UserLirbary)
+                .join(MusiqlRepository, UserLirbary.record_id == MusiqlRepository.uri)
+            ).where(UserLirbary.user_id == user_id)
 
         case QueryLang.history:
-            # One row per played track (and artist), most recently played first.
+            # Every played track, most recently played first.
             played = (
                 select(
                     MusiqlHistory.uri,
@@ -226,51 +236,77 @@ def parse_search_query(search_term: str, user_id) -> Select | None:
                 .group_by(MusiqlHistory.uri)
                 .subquery("played")
             )
-            stmt = (
-                select(MusiqlRepository, Artists, Albums)
+            stmt = _with_metadata_joins(
+                select(MusiqlRepository.uri, played.c.last_played.label("sort_key"))
                 .select_from(played)
                 .join(MusiqlRepository, MusiqlRepository.uri == played.c.uri)
-                .outerjoin(Albums, MusiqlRepository.album_uri == Albums.uri)
-                .outerjoin(
-                    RecordArtistAssociation,
-                    MusiqlRepository.uri == RecordArtistAssociation.record_uri,
-                )
-                .outerjoin(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
-                .order_by(played.c.last_played.desc(), MusiqlRepository.uri)
             )
-            text = search_term[len(words[0]) :].strip()
-            if text:
-                stmt = stmt.where(
-                    or_(
-                        MusiqlRepository.title.ilike(f"%{text}%"),
-                        MusiqlRepository.added_by.ilike(f"%{text}%"),
-                        Albums.album_name.ilike(f"%{text}%"),
-                        Artists.artist_name.ilike(f"%{text}%"),
-                    )
-                )
 
         case _:  # standard repo search
-            stmt = (
-                select(MusiqlRepository, Artists, Albums)
-                .select_from(MusiqlRepository)
-                .outerjoin(Albums, MusiqlRepository.album_uri == Albums.uri)
-                .outerjoin(
-                    RecordArtistAssociation,
-                    MusiqlRepository.uri == RecordArtistAssociation.record_uri,
-                )
-                .outerjoin(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
-                .where(
-                    or_(
-                        MusiqlRepository.title.ilike(f"%{search_term}%"),
-                        MusiqlRepository.added_by.ilike(f"%{search_term}%"),
-                        Albums.album_name.ilike(f"%{search_term}%"),
-                        Artists.artist_name.ilike(f"%{search_term}%"),
-                    )
-                )
-                .order_by(MusiqlRepository.created.desc())
+            text = search_term
+            stmt = _with_metadata_joins(
+                select(
+                    MusiqlRepository.uri, MusiqlRepository.created.label("sort_key")
+                ).select_from(MusiqlRepository)
             )
 
-    return stmt, command
+    if text:
+        stmt = stmt.where(_text_match(text))
+    return stmt.distinct(), command
+
+
+def _encode_cursor(sort_key: datetime, uri: str) -> str:
+    raw = json.dumps([sort_key.isoformat(), uri]).encode()
+    return base64.urlsafe_b64encode(raw).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, str]:
+    try:
+        sort_key, uri = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+        return datetime.fromisoformat(sort_key), uri
+    except (binascii.Error, ValueError, TypeError) as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="invalid cursor"
+        ) from e
+
+
+def _page_keys(keys: Select, limit: int | None, cursor: str | None) -> Select:
+    """Order the (uri, sort_key) rows, start after `cursor`, take limit + 1
+    (the extra row says whether there is another page).
+
+    Each row also carries `total`, the number of matches from the cursor on:
+    the window is computed before LIMIT, so on the first page it is the count
+    of the whole search."""
+    k = keys.subquery("keys")
+    stmt = select(k.c.uri, k.c.sort_key, func.count().over().label("total")).order_by(
+        k.c.sort_key.desc(), k.c.uri
+    )
+    if cursor:
+        after_key, after_uri = _decode_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                k.c.sort_key < after_key,
+                and_(k.c.sort_key == after_key, k.c.uri > after_uri),
+            )
+        )
+    if limit is not None:
+        stmt = stmt.limit(limit + 1)
+    return stmt
+
+
+async def _load_tracks(session, uris: list[str]) -> list[tuple]:
+    """(record, album, artists) for each uri, in the order given."""
+    if not uris:
+        return []
+    stmt = _with_metadata_joins(
+        select(MusiqlRepository, Artists, Albums).select_from(MusiqlRepository)
+    ).where(MusiqlRepository.uri.in_(uris))
+    tracks: dict[str, tuple] = {}
+    for rec, artist, alb in (await session.execute(stmt)).all():
+        _, _, artists = tracks.setdefault(rec.uri, (rec, alb, []))
+        if artist is not None:
+            artists.append(artist)
+    return [tracks[uri] for uri in uris if uri in tracks]
 
 
 def _log_routing(
@@ -435,81 +471,60 @@ async def advanced_search_songs(
     if (
         not is_command
         and nl_enabled
+        and not payload.cursor
         and looks_like_nl(
             query, settings.nl_route_min_words, settings.nl_route_prefixes
         )
     ):
         return nl_fallback("query_shape")
 
-    stmt, command = parse_search_query(
+    keys, command = parse_search_query(
         f"{HISTORY_COMMAND} {query}".strip() if history else query, user_id
     )
-    if stmt is None:
-        raise ValueError("search query parser failed to generate a statement")
 
-    if not is_command:
-        stmt = stmt.limit(settings.exact_search_limit)
+    # Plain listings come in pages; /play and /queue take every match (exact
+    # searches capped, as before) since the client acts on all of them.
+    paged = not action
+    if paged:
+        limit = settings.search_page_size
+    else:
+        limit = None if is_command else settings.exact_search_limit
+    cursor = payload.cursor if paged else None
 
     async with session_maker() as session:
         async with timer_log(label="search musiql", extra={"user_id": user_id}):
-            result = await session.execute(stmt)
+            page = (await session.execute(_page_keys(keys, limit, cursor))).all()
+            next_cursor = None
+            if limit is not None and len(page) > limit:
+                page = page[:limit]
+                if paged:
+                    next_cursor = _encode_cursor(page[-1].sort_key, page[-1].uri)
+            uris = [row.uri for row in page]
+            tracks = await _load_tracks(session, uris)
+        # Whole-search count, from the first page; the client keeps it.
+        total = None if cursor else (page[0].total if page else 0)
 
-        records = result.all()
-
-        if records is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="no records found"
-            )
-
-        if not records and not is_command and nl_enabled:
+        # A later page of a search that matched is never sent to the LLM.
+        if not tracks and not is_command and nl_enabled and not cursor:
             return nl_fallback("no_match")
 
-        if command != QueryLang.library:
-            identity_stmt = (
-                select(MusiqlRepository, Artists, Albums)
-                .select_from(UserLirbary)
-                .outerjoin(
-                    MusiqlRepository, UserLirbary.record_id == MusiqlRepository.uri
-                )
-                .outerjoin(Albums, MusiqlRepository.album_uri == Albums.uri)
-                .outerjoin(
-                    RecordArtistAssociation,
-                    MusiqlRepository.uri == RecordArtistAssociation.record_uri,
-                )
-                .outerjoin(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
-                .where(
-                    UserLirbary.user_id == user_id,
-                    or_(
-                        MusiqlRepository.title.ilike(f"%{query}%"),
-                        MusiqlRepository.added_by.ilike(f"%{query}%"),
-                        Albums.album_name.ilike(f"%{query}%"),
-                        Artists.artist_name.ilike(f"%{query}%"),
-                    ),
-                )
-                .order_by(MusiqlRepository.created.desc())
-            )
-
+        if command == QueryLang.library:
+            library_uris = set(uris)
+        else:
             async with timer_log(
                 label="filter search in library",
                 extra={"user_id": user_id},
             ):
-                result = await session.execute(identity_stmt)
-
-            identity_records = result.all()
-
-            identity_uris = [r.uri for r, _, _ in identity_records]
-
-            in_identity = [
-                True if uri in identity_uris else False
-                for uri in [r.uri for r, _, _ in records]
-            ]
-
-            search_context = list(zip(records, in_identity))
-
-        else:
-            search_context = list(zip(records, [True] * len(records)))
-
-    record_uris = [rec.uri for rec, _, _ in records]
+                library_uris = set(
+                    (
+                        await session.execute(
+                            select(UserLirbary.record_id).where(
+                                UserLirbary.user_id == user_id,
+                                UserLirbary.record_id.in_(uris),
+                            )
+                        )
+                    ).scalars()
+                )
 
     response = {
         "results": [
@@ -521,20 +536,21 @@ async def advanced_search_songs(
                 "duration_ms": rec.duration_ms,
                 "artists": [
                     {"uri": artist.uri, "name": artist.artist_name}
-                    for record, artist, _ in records
-                    if record.uri == rec.uri and artist is not None
+                    for artist in artists
                 ],
                 "added_by": rec.added_by,
-                "in_library": in_identity,
+                "in_library": rec.uri in library_uris,
                 "preview_url": alb.cover_preview_url,
                 "thumbnail_url": alb.cover_thumbnail_url,
             }
-            for i, ((rec, _, alb), in_identity) in enumerate(search_context)
-            if rec.uri not in record_uris[:i]
+            for rec, alb, artists in tracks
         ],
     }
 
     response["num_results"] = len(response["results"])
+    # Matches across all pages; None on later pages.
+    response["total_results"] = total
+    response["next_cursor"] = next_cursor
     response["nl_fallback"] = False
     response["action"] = action
     response["find"] = find
@@ -546,11 +562,10 @@ async def advanced_search_songs(
         None,
         response["num_results"],
     )
-    if len(records) == 1:
-        if payload.history_id > 0:
-            await update_duration(
-                payload.history_id, payload.duration_played, session_maker=session_maker
-            )
+    if len(tracks) == 1 and not cursor and payload.history_id > 0:
+        await update_duration(
+            payload.history_id, payload.duration_played, session_maker=session_maker
+        )
 
     return response
 
