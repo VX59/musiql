@@ -339,6 +339,8 @@ Lm2…|Karma Police|Radiohead|OK Computer|1997|264
 
 - Text filters are case-insensitive substring matches (`ilike`), the same as the current search.
 - Every argument is optional unless marked **required**. A tool called with no filters returns the most recently added rows.
+- **Filters the request didn't ask for are dropped** (prompt v17, `_drop_unasked` in `ToolTraceMiddleware`). The 4B model kept adding them despite the argument descriptions: in `NLSearchLog`, `in_my_library` was set 45 times for requests that never mention a library and 4 times when asked, and release years 6 times, never when asked. So `in_my_library` is dropped unless the query has a library word (my, mine, library, collection, have, own, saved, added, listen…, heard), and `released_after` / `released_before` unless it has a digit or an age word (old, new, recent, latest, classic, throwback, decade, eighties, …). The result starts with `note: ignored in_my_library: the request doesn't ask for that`. The word lists err wide, because a false match only keeps the model's choice. Over the logged queries the guard drops 29 filters and keeps all 5 that were asked for, including "songs I don't normally listen to", which the model maps to `in_my_library=false`.
+- **Exact repeats aren't run again** (prompt v17). A call with the same tool and arguments as an earlier call in the job (after dropping unasked filters) gets `error: you already called search_by_tags with exactly these arguments (step 4), which returned: no tracks found. The same call returns the same result. Change the arguments, use another tool, or call NLSearchResult now.` In the logs, 14 of 189 jobs repeated a call, up to 11 times in a row. A call that crashed (for example a database error) is not remembered, so it can be retried.
 
 ### Catalog
 
@@ -398,6 +400,9 @@ Returns: `{tracks: [Track]}` ordered by `MusiqlRepository.created` descending.
 
 #### `search_by_tags`
 Search the whole catalog by sound tags (style, mood, energy, …) and lyric tags (themes, sentiment, lyric_style), optionally narrowed by artist, release year and library. Most strongly matching first. Full arguments: [nl-search-tags.md §4](nl-search-tags.md#4-search_by_tags).
+
+#### `explore_tags`
+Look tags up in the knowledge graph ([knowledge-graph.md §5.5](knowledge-graph.md#55-explore_tags)). Takes the same per-category tag arguments as `search_by_tags` and returns, for each tag, its definition, its track count and its `broader` / `narrower` / `related` tags in every category, each with a track count, written in `search_by_tags` argument form. It returns tags, not tracks. Counts are limited to played tracks in `/history` jobs. Prompt rule 5 (v18) sends activity and situation requests ("music for cardio") here first.
 
 #### `search_similar`
 Find tracks that **sound** like one to five seed tracks, by CLAP embedding distance, with optional sound-tag, year and library filters. Full arguments: [nl-search-tags.md §5](nl-search-tags.md#5-search_similar).
@@ -499,6 +504,7 @@ Each tool is wrapped by `traced(tool)`, which records every call no matter how L
 ```
 
 - `result_preview` is the serialized tool result cut to about 500 chars.
+- `args` are the arguments the tool actually ran with. Filters dropped as unasked ([§6](#design-rules)) are recorded separately as `"dropped": {"in_my_library": true}`. A blocked repeat has `error` set to the repeat message.
 - Every entry is also streamed as a `progress` event as soon as the call finishes.
 - After the tool steps come two more entries:
   - `{"step": "llm", "llm_calls": 4, "llm_ms": 21340, "prompt_tokens": …, "completion_tokens": …}` (when llama.cpp reports usage)

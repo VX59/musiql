@@ -181,6 +181,8 @@ class NLSearchLog(Base):
     elapsed_ms: Mapped[int] = mapped_column(nullable=False)
     model: Mapped[str] = mapped_column(nullable=False)
     prompt_version: Mapped[str] = mapped_column(nullable=False)
+    # musiql-kg graph version (meta.yaml `version`) the job ran with.
+    kg_version: Mapped[int | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

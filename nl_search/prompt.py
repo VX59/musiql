@@ -5,7 +5,7 @@ from datetime import datetime
 from settings import get_settings
 
 # Bump whenever the prompt text changes; stored on every NLSearchLog row.
-PROMPT_VERSION = "v14"
+PROMPT_VERSION = "v18"
 
 FINAL_TOOL_NAME = "NLSearchResult"
 
@@ -31,7 +31,12 @@ production) and by lyrics (themes, sentiment, lyric_style). For requests about g
 mood, feel or lyric topics use search_by_tags with only the categories the user's \
 words imply, usually 1 to 3, and require only what the request cannot do without. \
 Example: "sad piano songs" -> instruments=[piano], mood=[sad], require=[instruments]. \
-"era" is what a \
+Broad labels like hip hop, rock, electronic, rapping or singing cover all their \
+sub-styles, so use them instead of listing sub-styles. When the request names \
+an activity or situation rather than a sound ("music for cardio", "something to \
+study to"), first call explore_tags with the closest tags (cardio -> \
+energy=[high energy]) to see which tags are linked to them and how many tracks have \
+each, then call search_by_tags with the ones that fit. "era" is what a \
 track sounds like; for \
 when it was released use released_after/released_before. If a request can't be \
 answered from tags, titles, artists, albums, years or the library, \
@@ -79,7 +84,7 @@ _HISTORY_LINE = (
     "Only songs the user has listened to can be returned, and every tool is "
     "already limited to them, so search as usual. For a time window or "
     "favourites add played_since and sort=most_played, e.g. 'my favourite rap "
-    "from last month' -> search_by_tags style=[trap, street rap, melodic rap], "
+    "from last month' -> search_by_tags style=[hip hop], "
     "played_since=30d, sort=most_played; 'chill stuff from this week' -> "
     "search_by_tags mood=[chill], played_since=7d; 'my most played Drake' -> "
     "search_tracks artist=Drake, sort=most_played. Use get_my_history only for "

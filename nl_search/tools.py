@@ -8,6 +8,8 @@ user's id comes from `ctx` through a closure and is never a tool argument.
 and resolve them with `_uri`.
 """
 
+import json
+import re
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Annotated, Literal
@@ -16,6 +18,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool, tool
 from loguru import logger
+from musiql_kg import load as load_kg
 from pydantic import Field
 from sqlalchemy import (
     ColumnElement,
@@ -64,6 +67,7 @@ from .formatting import (
     song_key,
     uris_to_ids,
 )
+from .prompt import FINAL_TOOL_NAME
 from .tag_args import (
     ALL_CATEGORIES,
     LYRIC_CATEGORIES,
@@ -101,6 +105,17 @@ def _no_tag_matches(required: list[str], other_filters: list[str]) -> str:
         f"no tracks found; nothing matches everything that must match "
         f"({', '.join(musts)}). Try again with fewer categories in require, and "
         "leave out filters the user did not ask for."
+    )
+
+
+def _closest_note(required: list[str], other_filters: list[str]) -> str:
+    """First line of a search_by_tags result where no track had the required tags
+    within the other filters, so the tags only ranked (docs/knowledge-graph.md
+    section 5.2)."""
+    return (
+        f"note: no track has the required tags ({', '.join(required)}) together "
+        f"with {', '.join(other_filters)}; these are the closest, best match first, "
+        "and may not have those tags\n"
     )
 
 
@@ -286,6 +301,87 @@ def _tag_conditions(filters: dict) -> list[ColumnElement]:
     return conditions
 
 
+def _expand_tags(filters: dict) -> dict:
+    """`filters` with each tag category's labels replaced by the stored values they
+    cover: broad labels ("hip hop", "rapping") become all of their sub-labels
+    (docs/knowledge-graph.md section 5.1). Every tag helper below works on stored
+    values, so call this first."""
+    kg = load_kg()
+    out = dict(filters)
+    for category in ALL_CATEGORIES:
+        if filters.get(category):
+            out[category] = kg.expand(category, filters[category])
+    return out
+
+
+def _rank_filters(filters: dict) -> dict:
+    """The tag filters _tag_rank may rank by: categories the model asked for with
+    specific labels only. A category with a broad label like "hip hop" filters but
+    doesn't rank: raw CLAP scores aren't comparable across labels, so ranking by the
+    best of its sub-labels puts whichever one scores highest everywhere (lo-fi hip
+    hop) first, and a specific label next to it (electronic + jazz) would push the
+    broad label's tracks to the back."""
+    kg = load_kg()
+    out = {}
+    for category in ALL_CATEGORIES:
+        labels = filters.get(category) or []
+        concepts = [kg.by_label(category, label) for label in labels]
+        if labels and all(c is not None and c.scored for c in concepts):
+            out[category] = [c.stored for c in concepts]
+    return out
+
+
+def _tag_display(category: str, stored: str) -> str:
+    """The current label of a stored tag value, for showing to the LLM."""
+    concept = load_kg().by_stored(category, stored)
+    return concept.label if concept is not None else stored
+
+
+TAG_RELATIONS = ("broader", "narrower", "related")
+
+
+def _explore_neighbours(concept) -> dict[str, list]:
+    """{relation: [Concept, ...]} of one concept's neighbours in the tag graph,
+    `related` across every category."""
+    kg = load_kg()
+    return {
+        "broader": [kg.concept(c) for c in concept.broader],
+        "narrower": [kg.concept(c) for c in concept.narrower],
+        "related": kg.related(concept),
+    }
+
+
+def _tag_has(concept) -> ColumnElement | None:
+    """Condition for a track carrying `concept` or any tag under it; None when no
+    tag under it is ever stored."""
+    stored = load_kg().expand(concept.category, [concept.label])
+    if not stored:
+        return None
+    labels = _tag_labels()
+    return or_(*(labels.contains({concept.category: [v]}) for v in stored))
+
+
+def _format_explored(concept, neighbours: dict[str, list], counts: dict) -> str:
+    """One explore_tags block: the tag, its track count and definition, then its
+    neighbours grouped by category in search_by_tags argument form."""
+    head = f"{concept.category}: {concept.label} ({counts.get(concept.id, 0)} tracks)"
+    if concept.definition:
+        head += f": {concept.definition}"
+    lines = [head]
+    for relation in TAG_RELATIONS:
+        by_cat: dict[str, list[str]] = {}
+        for n in neighbours[relation]:
+            by_cat.setdefault(n.category, []).append(
+                f"{n.label} ({counts.get(n.id, 0)})"
+            )
+        if by_cat:
+            groups = "; ".join(f"{c}=[{', '.join(v)}]" for c, v in by_cat.items())
+            lines.append(f"  {relation}: {groups}")
+    if len(lines) == 1:
+        lines.append("  (no linked tags)")
+    return "\n".join(lines)
+
+
 def _tag_query(
     filters: dict, require: list[str] | None
 ) -> tuple[list[ColumnElement], ColumnElement | None]:
@@ -342,7 +438,9 @@ def _library_condition(user_id: str, in_my_library: bool | None):
 
 async def _matched_tags(session, uris: list[str], filters: dict) -> dict[str, str]:
     """Map uri -> 'mood: dark; energy: high energy' for the requested labels each
-    track carries (tags is deferred, so the JSON path is selected explicitly)."""
+    track carries (tags is deferred, so the JSON path is selected explicitly).
+    `filters` holds stored values (_expand_tags), so "hip hop" reports the specific
+    sub-style each track has."""
     if not uris:
         return {}
     rows = (
@@ -361,7 +459,7 @@ async def _matched_tags(session, uris: list[str], filters: dict) -> dict[str, st
             if not wanted:
                 continue
             have = set(labels.get(category) or [])
-            matched = [label for label in wanted if label in have]
+            matched = [_tag_display(category, v) for v in wanted if v in have]
             if matched:
                 parts.append(f"{category}: {', '.join(matched)}")
         out[uri] = "; ".join(parts)
@@ -518,30 +616,96 @@ def _record(ctx: JobContext, entry: dict) -> None:
         )
 
 
+# The 4B model sets these without being asked: in the logs, in_my_library 45 times
+# for requests that never mention a library (4 times when asked), and release years
+# 6 times, never when asked. They are dropped unless the request has one of these
+# words. A false match only keeps the model's choice, so the lists err wide
+# ("listen" covers "songs I don't normally listen to", which the model maps to a
+# library filter).
+_LIBRARY_WORDS = re.compile(
+    r"\b(my|mine|library|collection|have|haven't|own|saved|added|listen\w*|heard)\b",
+    re.IGNORECASE,
+)
+_YEAR_WORDS = re.compile(
+    r"\d|\b(old|older|oldies|new|newer|newest|recent|recently|latest|classic|"
+    r"throwback|old-school|modern|decade|era|year|years|century|fifties|sixties|"
+    r"seventies|eighties|nineties)\b",
+    re.IGNORECASE,
+)
+_UNASKED = (
+    (("in_my_library",), _LIBRARY_WORDS),
+    (("released_after", "released_before"), _YEAR_WORDS),
+)
+
+
+def _drop_unasked(args: dict, query: str) -> tuple[dict, dict]:
+    """`args` without the library and release-year filters the request gives no
+    reason for, and the dropped ones ({name: value})."""
+    dropped = {}
+    for names, words in _UNASKED:
+        present = {n: args[n] for n in names if args.get(n) is not None}
+        if present and not words.search(query):
+            dropped |= present
+    return {k: v for k, v in args.items() if k not in dropped}, dropped
+
+
+def _repeat_error(name: str, step: int, earlier: str) -> str:
+    """Result of a call identical to an earlier one in the job, which isn't run
+    again: in the logs the model repeated a failing call up to 11 times."""
+    return (
+        f"you already called {name} with exactly these arguments (step {step}), "
+        f"which returned: {earlier}. The same call returns the same result. Change "
+        f"the arguments, use another tool, or call {FINAL_TOOL_NAME} now."
+    )
+
+
+def _summary(result: str) -> str:
+    """One line describing a tool result, for _repeat_error."""
+    rows = count_rows(result)
+    if rows:
+        return f"{rows} rows (shown above)"
+    lines = result.strip().splitlines()
+    return lines[0][:200] if lines else "nothing"
+
+
 class ToolTraceMiddleware(AgentMiddleware):
-    """Wraps every tool call: turns exceptions into error results for the LLM,
-    replaces catalog URIs in the result with short ids, records a trace entry and
-    emits `progress`."""
+    """Wraps every tool call: drops filters the request didn't ask for, answers
+    exact repeats without running them, turns exceptions into error results for the
+    LLM, replaces catalog URIs in the result with short ids, records a trace entry
+    and emits `progress`."""
 
     def __init__(self, ctx: JobContext) -> None:
         super().__init__()
         self.ctx = ctx
+        # (tool, canonical args) -> (step, result summary) of each distinct call.
+        self.calls: dict[tuple[str, str], tuple[int, str]] = {}
 
     async def awrap_tool_call(self, request, handler):
         ctx = self.ctx
         call = request.tool_call
         name = call["name"]
+        args = {k: v for k, v in (call.get("args") or {}).items() if v is not None}
+        args, dropped = _drop_unasked(args, ctx.query)
+        if dropped:
+            call = {**call, "args": args}
+            request = request.override(tool_call=call)
+        key = (name, json.dumps(args, sort_keys=True, default=str))
+        earlier = self.calls.get(key)
         ctx.step += 1
         step = ctx.step
         started = perf_counter()
         error = None
+        crashed = False
         try:
+            if earlier is not None:
+                raise ValueError(_repeat_error(name, *earlier))
             msg = await handler(request)
         except ValueError as e:
             error = str(e)
             msg = _error_message(call, f"error: {e}")
         except Exception as e:  # noqa: BLE001 - errors go back to the LLM
             logger.exception(f"nl_search tool {name} failed", extra={"job": ctx.job_id})
+            crashed = True  # may be transient (database), so a retry is allowed
             error = f"{type(e).__name__}: {e}"
             msg = _error_message(call, f"error: {name} failed ({type(e).__name__})")
 
@@ -556,15 +720,22 @@ class ToolTraceMiddleware(AgentMiddleware):
         ):
             # status="error" here means ToolNode rejected the arguments.
             error = result.removeprefix("error:").strip()
+        if earlier is None and not crashed:
+            self.calls[key] = (step, _summary(result))
+        if dropped and isinstance(msg, ToolMessage):
+            result = (
+                f"note: ignored {', '.join(dropped)}: the request doesn't ask for "
+                f"that\n{result}"
+            )
+            msg = msg.model_copy(update={"content": result})
 
         _record(
             ctx,
             {
                 "step": step,
                 "tool": name,
-                "args": {
-                    k: v for k, v in (call.get("args") or {}).items() if v is not None
-                },
+                "args": args,
+                **({"dropped": dropped} if dropped else {}),
                 "result_count": count_rows(result) if error is None else 0,
                 "result_preview": result[:PREVIEW_CHARS],
                 "truncated": is_truncated(result),
@@ -730,39 +901,65 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
             raise ValueError(
                 "give at least one tag; use search_tracks for other filters"
             )
-        conditions, match_count = _tag_query(filters, require)
-        stmt = _apply_track_filters(_track_uri_stmt(), filters).where(*conditions)
-        library = _library_condition(user_id, in_my_library)
-        if library is not None:
-            stmt = stmt.where(library)
-        order = [match_count.desc()] if match_count is not None else []
-        rank = _tag_rank(filters)
-        order += (
-            [rank.desc()] if rank is not None else [MusiqlRepository.created.desc()]
+        rank_filters = _rank_filters(filters)
+        rank = _tag_rank(rank_filters)
+        # How close a track is to the required tags; orders the rank_only fallback.
+        must_rank = _tag_rank(
+            {c: v for c, v in rank_filters.items() if c in (require or [])}
         )
-        stmt = with_plays(stmt, played_since, played_until, sort, order)
+        filters = _expand_tags(filters)
+        library = _library_condition(user_id, in_my_library)
+
+        def build(rank_only: bool = False) -> Select:
+            """The search. rank_only: the tags don't filter, they only order the
+            results: closest to the required tags first, then by how many requested
+            categories match, then by score."""
+            conditions, match_count = _tag_query(
+                filters, None if rank_only else require
+            )
+            if rank_only:
+                conditions = []
+            stmt = _apply_track_filters(_track_uri_stmt(), filters).where(*conditions)
+            if library is not None:
+                stmt = stmt.where(library)
+            order = [must_rank.desc()] if rank_only and must_rank is not None else []
+            order += [match_count.desc()] if match_count is not None else []
+            order += (
+                [rank.desc()] if rank is not None else [MusiqlRepository.created.desc()]
+            )
+            return with_plays(stmt, played_since, played_until, sort, order)
+
+        required = [
+            c for c in ALL_CATEGORIES if filters.get(c) and c in (require or [])
+        ]
+        other_filters = [
+            name
+            for name in (
+                "artist",
+                "released_after",
+                "released_before",
+                "in_my_library",
+                "played_since",
+                "played_until",
+            )
+            if filters.get(name) is not None
+        ]
+        note = ""
+        cap = _cap(limit, row_limit)
         async with ctx.session_maker() as session:
-            rows, more = await _fetch_limited(session, stmt, _cap(limit, row_limit))
+            rows, more = await _fetch_limited(session, build(), cap)
+            if not rows and required and (other_filters or history):
+                # Seen in practice: "upbeat tony bennett" -> artist plus required
+                # energy=[high energy], but he has no high-energy tracks. The useful
+                # answer is his tracks, most upbeat first (docs/knowledge-graph.md
+                # section 5.2).
+                rows, more = await _fetch_limited(session, build(rank_only=True), cap)
+                if rows:
+                    note = _closest_note(
+                        required, other_filters or ["your listening history"]
+                    )
             if not rows:
-                return _no_tag_matches(
-                    [
-                        c
-                        for c in ALL_CATEGORIES
-                        if filters.get(c) and c in (require or [])
-                    ],
-                    [
-                        name
-                        for name in (
-                            "artist",
-                            "released_after",
-                            "released_before",
-                            "in_my_library",
-                            "played_since",
-                            "played_until",
-                        )
-                        if filters.get(name) is not None
-                    ],
-                )
+                return _no_tag_matches(required, other_filters)
             uris = [r[0] for r in rows]
             hydrated = await _hydrate(session, uris)
             matched = await _matched_tags(session, uris, filters)
@@ -771,11 +968,62 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         if history:
             extra_columns.append("plays")
             extras = [[*e, r.plays] for e, r in zip(extras, rows, strict=True)]
-        return format_tracks(
+        return note + format_tracks(
             [hydrated[r[0]] for r in rows],
             extra_columns=extra_columns,
             extras=extras,
             more=more,
+        )
+
+    @tool
+    async def explore_tags(
+        style: Style = None,
+        era: Era = None,
+        vocals: Vocals = None,
+        mood: Mood = None,
+        energy: Energy = None,
+        instruments: Instruments = None,
+        drums: Drums = None,
+        production: Production = None,
+        themes: Themes = None,
+        sentiment: Sentiment = None,
+        lyric_style: LyricStyle = None,
+    ) -> str:
+        """Look tags up in the tag graph: what each means, how many tracks have
+        it, and which tags in any category are linked to it (broader, narrower,
+        related), with their track counts. Returns tags, not tracks. Use it when
+        the request describes an activity or situation rather than a sound
+        (working out, studying, a rainy night): explore the closest tags, then
+        call search_by_tags with the linked tags that fit."""
+        filters = locals()
+        kg = load_kg()
+        explored = [
+            kg.by_label(category, label)
+            for category in ALL_CATEGORIES
+            for label in filters.get(category) or []
+        ]
+        explored = [k for k in explored if k is not None]
+        if not explored:
+            raise ValueError("give at least one tag to explore")
+        neighbours = {k.id: _explore_neighbours(k) for k in explored}
+        to_count = {k.id: k for k in explored}
+        for rels in neighbours.values():
+            for concepts in rels.values():
+                to_count.update((n.id, n) for n in concepts)
+        conditions = {cid: _tag_has(k) for cid, k in to_count.items()}
+        counted = [cid for cid, cond in conditions.items() if cond is not None]
+        counts: dict[str, int] = {}
+        if counted:
+            stmt = scoped(
+                select(
+                    *(func.count().filter(conditions[cid]) for cid in counted)
+                ).where(MusiqlRepository.tags["status"].astext == "done")
+            )
+            async with ctx.session_maker() as session:
+                row = (await session.execute(stmt)).one()
+            counts = dict(zip(counted, row, strict=True))
+        return "\n".join(
+            _format_explored(k, neighbours[k.id], counts) for k in explored
         )
 
     @tool
@@ -803,7 +1051,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         "sounds like X" / "similar to X": pass X as seed_title (and seed_artist).
         Only add the tag, year or library filters when the user asks for them,
         e.g. "like X but more energetic"."""
-        filters = locals()
+        filters = _expand_tags(locals())
         seeds = list(dict.fromkeys(_uri(ctx, r) for r in seed_ids or []))
         if not seeds and not seed_title:
             raise ValueError("give seed_title (or seed_ids)")
@@ -1237,6 +1485,7 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
     common = [
         search_tracks,
         search_by_tags,
+        explore_tags,
         search_similar,
         search_artists,
         search_albums,

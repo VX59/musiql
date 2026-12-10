@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 
 from loguru import logger
+from musiql_kg import load as load_kg
 
 from database.models import NLSearchLog
 from nl_search.context import JobContext
@@ -38,6 +39,7 @@ async def write_search_log(
             elapsed_ms=int(elapsed_ms),
             model=model,
             prompt_version=prompt_version,
+            kg_version=load_kg().version,
         )
         async with ctx.session_maker() as session:
             session.add(row)

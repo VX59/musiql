@@ -17,13 +17,15 @@ from pydantic import Field
 
 _kg = load()
 
-# {category: [label, ...]} in graph file order. Abstract concepts ("hip hop") are not
-# offered yet; tools pass labels straight to SQL, which matches while label == stored.
+# {category: [label, ...]} in graph file order, including broad (abstract) labels like
+# "hip hop" or "rapping". Tools turn labels into stored values with `_kg.expand` before
+# building SQL, so a broad label matches all of its sub-labels
+# (docs/knowledge-graph.md section 5.1).
 SOUND_CATEGORIES: dict[str, list[str]] = {
-    c.name: _kg.labels(c.name) for c in _kg.sound_categories()
+    c.name: _kg.labels(c.name, abstract=True) for c in _kg.sound_categories()
 }
 LYRIC_CATEGORIES: dict[str, list[str]] = {
-    c.name: _kg.labels(c.name) for c in _kg.lyric_categories()
+    c.name: _kg.labels(c.name, abstract=True) for c in _kg.lyric_categories()
 }
 
 # Every category, sound first, in a fixed order.
