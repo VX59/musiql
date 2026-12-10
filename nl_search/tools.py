@@ -11,6 +11,7 @@ and resolve them with `_uri`.
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from difflib import get_close_matches
 from time import perf_counter
 from typing import Annotated, Literal
 
@@ -338,6 +339,59 @@ def _tag_display(category: str, stored: str) -> str:
 
 
 TAG_RELATIONS = ("broader", "narrower", "related")
+# What explore_tags looks up: sound categories except era. With era and the lyric
+# categories on offer the 4B model filled them with era=2010s, themes=street life
+# and lyric_style=storytelling on nearly every call and carried them into the
+# search (docs/knowledge-graph.md section 5.5).
+EXPLORE_CATEGORIES = [c for c in SOUND_CATEGORIES if c != "era"]
+MAX_EXPLORE = 4
+
+ExploreTags = Annotated[
+    list[str],
+    Field(
+        min_length=1,
+        max_length=MAX_EXPLORE,
+        description="Tags as 'category: label', using the labels of search_by_tags, "
+        "e.g. ['energy: high energy', 'style: hard rock']. Categories: "
+        + ", ".join(EXPLORE_CATEGORIES),
+    ),
+]
+
+
+def _resolve_explore(tags: list[str]) -> tuple[list, list[str]]:
+    """The concepts named by explore_tags' 'category: label' strings, and a note
+    for each one that was skipped. Labels match case-insensitively; a missing
+    category searches every explorable one. A plain string, not an enum, keeps
+    the schema about 1k tokens smaller than per-category enum arguments, which
+    pushed jobs past the 8k context."""
+    kg = load_kg()
+    found, notes = [], []
+    for raw in tags:
+        category, sep, label = raw.partition(":")
+        if not sep:
+            category, label = "", raw
+        category, label = category.strip().lower(), label.strip()
+        if category and category not in EXPLORE_CATEGORIES:
+            notes.append(
+                f"skipped {raw!r}: explore_tags only takes "
+                + ", ".join(EXPLORE_CATEGORIES)
+            )
+            continue
+        cats = [category] if category else EXPLORE_CATEGORIES
+        by_lower = {k.label.lower(): k for c in cats for k in kg.categories[c].concepts}
+        concept = by_lower.get(label.lower())
+        if concept is None:
+            close = get_close_matches(label.lower(), by_lower, n=3, cutoff=0.5)
+            hint = ", ".join(
+                f"{by_lower[m].category}: {by_lower[m].label}" for m in close
+            )
+            notes.append(
+                f"unknown tag {raw!r}" + (f"; closest: {hint}" if hint else "")
+            )
+            continue
+        if concept not in found:
+            found.append(concept)
+    return found, notes
 
 
 def _explore_neighbours(concept) -> dict[str, list]:
@@ -976,35 +1030,16 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         )
 
     @tool
-    async def explore_tags(
-        style: Style = None,
-        era: Era = None,
-        vocals: Vocals = None,
-        mood: Mood = None,
-        energy: Energy = None,
-        instruments: Instruments = None,
-        drums: Drums = None,
-        production: Production = None,
-        themes: Themes = None,
-        sentiment: Sentiment = None,
-        lyric_style: LyricStyle = None,
-    ) -> str:
+    async def explore_tags(tags: ExploreTags) -> str:
         """Look tags up in the tag graph: what each means, how many tracks have
         it, and which tags in any category are linked to it (broader, narrower,
         related), with their track counts. Returns tags, not tracks. Use it when
         the request describes an activity or situation rather than a sound
         (working out, studying, a rainy night): explore the closest tags, then
         call search_by_tags with the linked tags that fit."""
-        filters = locals()
-        kg = load_kg()
-        explored = [
-            kg.by_label(category, label)
-            for category in ALL_CATEGORIES
-            for label in filters.get(category) or []
-        ]
-        explored = [k for k in explored if k is not None]
+        explored, notes = _resolve_explore(tags)
         if not explored:
-            raise ValueError("give at least one tag to explore")
+            raise ValueError("; ".join(notes) or "give at least one tag to explore")
         neighbours = {k.id: _explore_neighbours(k) for k in explored}
         to_count = {k.id: k for k in explored}
         for rels in neighbours.values():
@@ -1023,7 +1058,8 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 row = (await session.execute(stmt)).one()
             counts = dict(zip(counted, row, strict=True))
         return "\n".join(
-            _format_explored(k, neighbours[k.id], counts) for k in explored
+            [f"note: {n}" for n in notes]
+            + [_format_explored(k, neighbours[k.id], counts) for k in explored]
         )
 
     @tool

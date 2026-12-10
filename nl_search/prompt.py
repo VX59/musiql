@@ -5,7 +5,7 @@ from datetime import datetime
 from settings import get_settings
 
 # Bump whenever the prompt text changes; stored on every NLSearchLog row.
-PROMPT_VERSION = "v18"
+PROMPT_VERSION = "v19"
 
 FINAL_TOOL_NAME = "NLSearchResult"
 
@@ -33,10 +33,13 @@ words imply, usually 1 to 3, and require only what the request cannot do without
 Example: "sad piano songs" -> instruments=[piano], mood=[sad], require=[instruments]. \
 Broad labels like hip hop, rock, electronic, rapping or singing cover all their \
 sub-styles, so use them instead of listing sub-styles. When the request names \
-an activity or situation rather than a sound ("music for cardio", "something to \
-study to"), first call explore_tags with the closest tags (cardio -> \
-energy=[high energy]) to see which tags are linked to them and how many tracks have \
-each, then call search_by_tags with the ones that fit. "era" is what a \
+an activity or situation ("music for cardio", "something to study to"), first call \
+explore_tags with only the tag the activity suggests (cardio -> energy=[high \
+energy]), then call search_by_tags. Every genre or other tag the user named goes in \
+that search and in require; linked tags from explore_tags may only be added to rank, \
+never in place of what the user named. Example: "jazz for a dinner party" -> \
+explore_tags mood=[chill], then search_by_tags style=[jazz], mood=[chill], \
+require=[style]. "era" is what a \
 track sounds like; for \
 when it was released use released_after/released_before. If a request can't be \
 answered from tags, titles, artists, albums, years or the library, \

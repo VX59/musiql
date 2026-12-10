@@ -1,6 +1,9 @@
 import dataclasses
 from typing import Any
 
+# data models for parsing spotify data
+# not intended to be used to represent data through the ui
+
 
 @dataclasses.dataclass
 class spotify_user:

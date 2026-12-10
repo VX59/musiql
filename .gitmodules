@@ -13,3 +13,6 @@
 [submodule "musiql-kg"]
 	path = musiql-kg
 	url = git@github.com:VX59/musiql-kg.git
+[submodule "musiql-discord-bot"]
+	path = musiql-discord-bot
+	url = git@github.com:VX59/musiql-discord-bot.git
