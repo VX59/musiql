@@ -85,7 +85,7 @@ def get_llm() -> ChatOpenAI:
     """The worker's single chat model factory. Thinking is disabled on every call."""
     settings = get_settings()
     return ChatOpenAI(
-        base_url=_llm_base_url(settings.llm_api_url),
+        base_url=_llm_base_url(settings.require_llm_api_url()),
         api_key="none",
         model=settings.llm_model,
         timeout=settings.nl_search_timeout_s,

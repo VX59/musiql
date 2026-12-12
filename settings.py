@@ -22,7 +22,9 @@ class Settings(BaseSettings):
     spotify_client_id: str
     spotify_client_secret: str
 
-    llm_api_url: str
+    # Only the API's NL search and the tagger use the LLM; other services (e.g.
+    # the scraper) can run without it. Read it through require_llm_api_url().
+    llm_api_url: str | None = None
     llm_model: str = "qwen3-4b"
 
     tagger_poll_seconds: int = 30
@@ -50,6 +52,13 @@ class Settings(BaseSettings):
         env_file_encoding = "utf-8"
         case_sensitive = False
         extra = "ignore"
+
+    def require_llm_api_url(self) -> str:
+        if not self.llm_api_url:
+            raise RuntimeError(
+                "LLM_API_URL is not set; it is required for NL search and tagging"
+            )
+        return self.llm_api_url
 
 
 @lru_cache

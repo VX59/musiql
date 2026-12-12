@@ -169,7 +169,9 @@ def lyrics_outcome(meta: TrackMeta, prev_attempts: int = 0) -> LyricsOutcome:
     if found.status != "found":
         return LyricsOutcome(block, {})
     try:
-        tags = lyric_tags(found.text, settings.llm_api_url, settings.llm_model)
+        tags = lyric_tags(
+            found.text, settings.require_llm_api_url(), settings.llm_model
+        )
     except LLMError as e:
         attempts = prev_attempts + (0 if _llm_unreachable(e) else 1)
         logger.warning(f"tagger: LLM failed for {meta.uri} (attempts={attempts}): {e}")
