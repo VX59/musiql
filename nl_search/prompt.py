@@ -5,7 +5,7 @@ from datetime import datetime
 from settings import get_settings
 
 # Bump whenever the prompt text changes; stored on every NLSearchLog row.
-PROMPT_VERSION = "v19"
+PROMPT_VERSION = "v20"
 
 FINAL_TOOL_NAME = "NLSearchResult"
 
@@ -52,8 +52,9 @@ searches find nothing useful, stop and return an empty list.
    - ids: the chosen track ids, in play order (may be empty)
    - reason: one short sentence for the user describing the music you picked \
 (artists, sound, feel), not the filters or tools you used.
-9. "Sounds like X" / "similar to X": call search_similar with seed_title=X (and \
-seed_artist if the user named one). Never write an id yourself.
+9. "Sounds like X" / "similar to X": call search_similar. If X is a song, pass \
+seed_title=X (and seed_artist if the user named one). If X is an artist, pass \
+seed_artist_id (from the catalog hints) or seed_artist=X. Never write an id yourself.
 10. Prefer one call with several filters over several calls you combine yourself, \
 e.g. search_by_tags with in_my_library=true rather than search_by_tags plus \
 get_my_library.

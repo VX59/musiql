@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy import Select, and_, delete, func, or_, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.future import select
 from sqlalchemy.orm import sessionmaker
 
@@ -601,10 +602,16 @@ async def add_to_library(
     session_maker: sessionmaker = Depends(get_session),
     user_id: str = Depends(get_current_user),
 ):
-    new_record = UserLirbary(user_id=user_id, record_id=uri)
+    # Idempotent: adding a track that's already in the library is a no-op,
+    # not a primary-key violation (500).
+    stmt = (
+        pg_insert(UserLirbary)
+        .values(user_id=user_id, record_id=uri)
+        .on_conflict_do_nothing(index_elements=["user_id", "record_id"])
+    )
 
     async with session_maker() as session, session.begin():
-        session.add(new_record)
+        await session.execute(stmt)
 
     return {"status": f"successfully added {uri} to {user_id}'s library"}
 

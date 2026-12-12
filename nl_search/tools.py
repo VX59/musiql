@@ -47,8 +47,11 @@ from database.models import (
     UserLirbary,
 )
 from database.similarity import (
+    artist_seed_uris,
     contains,
     embedded_uris,
+    find_artist,
+    not_by_artist,
     seed_candidates,
     similar_tracks,
     track_artist_matches,
@@ -93,7 +96,8 @@ UNKNOWN_SEED = (
     "error: that track is no longer in the catalog. Pass the song's title as "
     "seed_title (and its artist as seed_artist) instead."
 )
-NO_SEED_MATCH = "error: no track matches that seed_title / seed_artist"
+NO_SEED_MATCH = "error: no track or artist matches that seed_title / seed_artist"
+NO_ARTIST_SEED = "error: none of that artist's tracks are tagged yet"
 
 
 def _no_tag_matches(required: list[str], other_filters: list[str]) -> str:
@@ -148,7 +152,11 @@ InMyLibrary = Annotated[
     "'my songs'). true = only tracks in my library, false = only tracks not in it",
 ]
 SeedTitle = Annotated[str | None, "Title of the song to start from, e.g. Lately"]
-SeedArtist = Annotated[str | None, "Artist of that song, if the user named one"]
+SeedArtist = Annotated[
+    str | None,
+    "Artist of that song, if the user named one. Alone (no seed_title): find "
+    "tracks that sound like this artist",
+]
 MAX_SEEDS = 5
 
 
@@ -1073,6 +1081,14 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
                 "earlier results"
             ),
         ] = None,
+        seed_artist_id: Annotated[
+            str | None,
+            Field(
+                description="Instead of seed_title: an artist id (ar1, …), to find "
+                "tracks that sound like that artist",
+                pattern=ARTIST_ID_PATTERN,
+            ),
+        ] = None,
         style: Style = None,
         era: Era = None,
         vocals: Vocals = None,
@@ -1083,14 +1099,16 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         in_my_library: InMyLibrary = None,
         limit: Limit = None,
     ) -> str:
-        """Find tracks that SOUND like a song, by audio similarity. Use for
-        "sounds like X" / "similar to X": pass X as seed_title (and seed_artist).
-        Only add the tag, year or library filters when the user asks for them,
-        e.g. "like X but more energetic"."""
+        """Find tracks that SOUND like a song or an artist, by audio similarity.
+        Use for "sounds like X" / "similar to X": for a song pass X as seed_title
+        (and seed_artist); for an artist pass seed_artist_id, or seed_artist
+        alone. Only add the tag, year or library filters when the user asks for
+        them, e.g. "like X but more energetic"."""
         filters = _expand_tags(locals())
         seeds = list(dict.fromkeys(_uri(ctx, r) for r in seed_ids or []))
-        if not seeds and not seed_title:
-            raise ValueError("give seed_title (or seed_ids)")
+        artist_uri = _uri(ctx, seed_artist_id)
+        if not seeds and not seed_title and not seed_artist and not artist_uri:
+            raise ValueError("give seed_title, seed_artist_id or seed_ids")
         if len(seeds) > MAX_SEEDS:
             raise ValueError(f"give at most {MAX_SEEDS} seed_ids")
         where = []
@@ -1103,15 +1121,40 @@ def build_tools(ctx: JobContext) -> list[BaseTool]:
         library = _library_condition(user_id, in_my_library)
         if library is not None:
             where.append(library)
-        # The /history filter is never dropped; the others may be (below).
+        # Never dropped (below): the /history filter, and for an artist seed,
+        # leaving out that artist's own tracks. The other filters may be.
         scope_where = [_played(user_id)] if history else []
         async with ctx.session_maker() as session:
             seed_note = ""
-            if not seeds:
+            if not seeds and artist_uri is None and seed_title:
                 uri, seed_note = await _resolve_seed(session, seed_title, seed_artist)
-                if uri is None:
+                if uri is not None:
+                    seeds = [uri]
+            if not seeds and artist_uri is None:
+                # An artist rather than a song: seed_artist alone, or a
+                # seed_title that is no track's title but is an artist's name
+                # ("similar to 2hollis").
+                artist = await find_artist(session, seed_artist or seed_title or "")
+                if artist is None and seed_title and seed_artist:
+                    artist = await find_artist(session, seed_title)
+                if artist is None:
                     return NO_SEED_MATCH
-                seeds = [uri]
+                artist_uri = artist[0]
+            if not seeds:
+                seeds = await artist_seed_uris(session, artist_uri)
+                if not seeds:
+                    return NO_ARTIST_SEED
+                name = (
+                    await session.execute(
+                        select(Artists.artist_name).where(Artists.uri == artist_uri)
+                    )
+                ).scalar_one_or_none()
+                seed_note = (
+                    f"note: seeded from {len(seeds)} tracks by {name}; "
+                    f"their own tracks are left out\n"
+                )
+                # "Sounds like X" means other artists.
+                scope_where.append(not_by_artist(artist_uri))
             known = await _existing_tracks(session, seeds)
             if not known:
                 return UNKNOWN_SEED

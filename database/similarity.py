@@ -9,7 +9,7 @@ CLAP, so the API and nl-search processes can use it.
 from collections.abc import Sequence
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import ColumnElement, func, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models import (
@@ -27,6 +27,18 @@ def contains(column, text: str):
     return column.ilike(f"%{escaped}%", escape="\\")
 
 
+def name_matches(column, text: str):
+    """`contains`, but also ignoring spaces: "2 hollis" matches "2hollis" and
+    "21savage" matches "21 Savage"."""
+    squashed = "".join(text.split())
+    if not squashed:
+        return contains(column, text)
+    return or_(
+        contains(column, text),
+        contains(func.replace(column, " ", ""), squashed),
+    )
+
+
 def track_artist_matches(text: str):
     """EXISTS condition: one of the track's artists matches `text`."""
     return (
@@ -34,7 +46,65 @@ def track_artist_matches(text: str):
         .join(Artists, RecordArtistAssociation.artist_uri == Artists.uri)
         .where(
             RecordArtistAssociation.record_uri == MusiqlRepository.uri,
-            contains(Artists.artist_name, text),
+            name_matches(Artists.artist_name, text),
+        )
+        .exists()
+    )
+
+
+async def find_artist(session: AsyncSession, name: str) -> tuple[str, str] | None:
+    """(uri, name) of the artist the user most likely means by `name`: an exact
+    (case- and space-insensitive) match first, then the one with most tracks."""
+    name = name.strip()
+    if not name:
+        return None
+    squashed = "".join(name.lower().split())
+    track_count = func.count(RecordArtistAssociation.record_uri)
+    stmt = (
+        select(Artists.uri, Artists.artist_name)
+        .outerjoin(
+            RecordArtistAssociation,
+            RecordArtistAssociation.artist_uri == Artists.uri,
+        )
+        .where(name_matches(Artists.artist_name, name))
+        .group_by(Artists.uri, Artists.artist_name)
+        .order_by(
+            (func.replace(func.lower(Artists.artist_name), " ", "") == squashed).desc(),
+            track_count.desc(),
+            Artists.uri,
+        )
+        .limit(1)
+    )
+    row = (await session.execute(stmt)).first()
+    return (row.uri, row.artist_name) if row else None
+
+
+async def artist_seed_uris(
+    session: AsyncSession, artist_uri: str, limit: int = 50
+) -> list[str]:
+    """Tagged (embedded) tracks credited to the artist, newest first: the seeds
+    for "similar to <artist>"."""
+    stmt = (
+        select(MusiqlRepository.uri)
+        .join(
+            RecordArtistAssociation,
+            RecordArtistAssociation.record_uri == MusiqlRepository.uri,
+        )
+        .join(TrackEmbeddings, TrackEmbeddings.uri == MusiqlRepository.uri)
+        .where(RecordArtistAssociation.artist_uri == artist_uri)
+        .order_by(MusiqlRepository.created.desc(), MusiqlRepository.uri)
+        .limit(limit)
+    )
+    return list((await session.execute(stmt)).scalars())
+
+
+def not_by_artist(artist_uri: str):
+    """Condition: no credited artist of the track is `artist_uri`."""
+    return ~(
+        select(RecordArtistAssociation.record_uri)
+        .where(
+            RecordArtistAssociation.record_uri == MusiqlRepository.uri,
+            RecordArtistAssociation.artist_uri == artist_uri,
         )
         .exists()
     )

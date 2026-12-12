@@ -5,6 +5,12 @@ from typing import Any
 # not intended to be used to represent data through the ui
 
 
+def _known_fields(cls, data: dict) -> dict:
+    """Drop keys the dataclass doesn't declare (Spotify adds fields over time)."""
+    names = {f.name for f in dataclasses.fields(cls)}
+    return {k: v for k, v in data.items() if k in names}
+
+
 @dataclasses.dataclass
 class spotify_user:
     external_urls: dict
@@ -16,7 +22,7 @@ class spotify_user:
 
     @classmethod
     def create_from_dict(cls, user):
-        return cls(**user)
+        return cls(**_known_fields(cls, user))
 
 
 @dataclasses.dataclass
@@ -70,7 +76,7 @@ class spotify_artist:
 
     @classmethod
     def create_from_dict(cls, artist: dict):
-        return cls(**artist)
+        return cls(**_known_fields(cls, artist))
 
 
 @dataclasses.dataclass
@@ -95,7 +101,7 @@ class spotify_album:
 
     @classmethod
     def create_from_dict(cls, album: dict):
-        obj = cls(**album)
+        obj = cls(**_known_fields(cls, album))
         obj.artists = [
             spotify_artist.create_from_dict(a) for a in album.get("artists", [])
         ]

@@ -1,8 +1,11 @@
 import os
 import pickle
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, status
+from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy.future import select
 from sqlalchemy.orm import sessionmaker
@@ -105,45 +108,101 @@ def save_album(code_holder, album_id, job_uri):
     return outpath, s3_key, len(all_items)
 
 
-def save_playlist(code_holder, playlist_id, job_uri):
-    all_items = []
-    url = f"https://api.spotify.com/v1/playlists/{playlist_id}"
-    headers = {"Authorization": f"Bearer {code_holder['access_token']}"}
+MAX_RATE_LIMIT_WAITS = 5
 
-    first_page = True
 
-    while url:
+def _spotify_get(code_holder, url: str, label: str) -> dict:
+    """GET a Spotify URL, refreshing the token on 401 and waiting out 429s.
 
-        @retry(code_holder, label="get playlist metadata chunk")
-        def save_playlist_request():
-            return requests.get(url, headers=headers)
+    The Authorization header is built inside the request so a token refreshed
+    by @retry is actually used on the retry.
+    """
+    for _ in range(MAX_RATE_LIMIT_WAITS + 1):
 
-        response = save_playlist_request()
+        @retry(code_holder, label=label)
+        def request():
+            headers = {"Authorization": f"Bearer {code_holder['access_token']}"}
+            return requests.get(url, headers=headers, timeout=15)
+
+        response = request()
+
+        if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+            wait = int(response.headers.get("Retry-After", "1")) + 1
+            logger.warning(f"spotify rate limited on {label}; waiting {wait}s")
+            time.sleep(wait)
+            continue
+
         data = response.json()
-
         if "error" in data:
             raise HTTPException(status_code=response.status_code, detail=data["error"])
+        return data
 
-        if first_page:
-            # The playlist object nests the first page of entries under "items"
-            # (formerly "tracks"). Spotify omits it entirely for playlists the
-            # authenticated user doesn't own or collaborate on.
-            page = data.get("items") or data.get("tracks")
-            if page is None:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=(
-                        f"Spotify returned no items for playlist {playlist_id}; "
-                        "it is likely not owned by or shared with the linked "
-                        "Spotify account"
-                    ),
-                )
-            first_page = False
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"spotify kept rate limiting {label}",
+    )
+
+
+def _with_offset(href: str, offset: int, limit: int) -> str:
+    parts = urlsplit(href)
+    query = dict(parse_qsl(parts.query))
+    query["offset"] = str(offset)
+    query["limit"] = str(limit)
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def save_playlist(code_holder, playlist_id, job_uri):
+    data = _spotify_get(
+        code_holder,
+        f"https://api.spotify.com/v1/playlists/{playlist_id}",
+        label="get playlist metadata",
+    )
+
+    # The playlist object nests the first page of entries under "items"
+    # (formerly "tracks"). Spotify omits it entirely for playlists the
+    # authenticated user doesn't own or collaborate on.
+    page = data.get("items") or data.get("tracks")
+    if page is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Spotify returned no items for playlist {playlist_id}; "
+                "it is likely not owned by or shared with the linked "
+                "Spotify account"
+            ),
+        )
+
+    total = page.get("total") or 0
+    limit = page.get("limit") or 50
+    # Base URL for the items endpoint, so pages can be requested by offset
+    # rather than trusting Spotify to always hand back a `next` link.
+    items_href = page.get("href")
+
+    all_items = list(page.get("items") or [])
+
+    while len(all_items) < total:
+        offset = len(all_items)
+        if page.get("next"):
+            url = page["next"]
+        elif items_href:
+            url = _with_offset(items_href, offset, limit)
         else:
-            page = data
+            break
 
-        all_items.extend(page.get("items") or [])
-        url = page.get("next")
+        page = _spotify_get(
+            code_holder, url, label=f"get playlist items offset={offset}"
+        )
+        chunk = page.get("items") or []
+        if not chunk:
+            break
+        all_items.extend(chunk)
+
+    if len(all_items) < total:
+        logger.warning(
+            f"playlist {playlist_id}: fetched {len(all_items)} of {total} entries"
+        )
+    else:
+        logger.info(f"playlist {playlist_id}: fetched {len(all_items)} entries")
 
     items_obj: list[spotify_item] = [
         spotify_item.create_from_dict(track)
@@ -158,7 +217,8 @@ def save_playlist(code_holder, playlist_id, job_uri):
     with open(outpath, "wb") as f:
         pickle.dump(items_obj, f)
 
-    return outpath, s3_key, len(all_items)
+    # Count what the worker will actually process, so progress can reach it.
+    return outpath, s3_key, len(items_obj)
 
 
 upload_job_router = APIRouter()

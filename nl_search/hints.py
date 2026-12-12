@@ -6,7 +6,8 @@ blinding lights but slower" to search_by_tags instead of search_similar. So
 before the agent runs, the query is matched against the catalog and the matches
 go into the user message with short ids (``build_user_message(hints=...)``):
 
-- Artists: whole-phrase, case-insensitive matches against every artist name.
+- Artists: whole-phrase, case-insensitive matches against every artist name,
+  loose about spacing ("2 hollis" finds 2hollis).
   Names under MIN_ARTIST_CHARS are skipped, and a name inside a longer matched
   name is dropped ("Future" inside "Metro Boomin & Future").
 - Songs: only the phrase after "like", "similar to" or "sounds like", up to a
@@ -54,6 +55,24 @@ def base_title(title: str) -> str:
 _artists: tuple[float, list[tuple[str, str, re.Pattern]]] | None = None
 
 
+def _name_pattern(name: str) -> str:
+    """Whole-phrase regex for an artist name that ignores spacing: "2hollis"
+    also matches "2 hollis", and "21 Savage" also matches "21savage". A space
+    may be added or dropped where letters meet digits, and any space in the
+    name is optional."""
+    parts = []
+    for i, ch in enumerate(name.strip()):
+        if ch.isspace():
+            if parts and parts[-1] != r"\s*":
+                parts.append(r"\s*")
+            continue
+        prev = name.strip()[i - 1] if i else ""
+        if prev.isalnum() and ch.isalnum() and prev.isdigit() != ch.isdigit():
+            parts.append(r"\s?")
+        parts.append(re.escape(ch))
+    return rf"(?<!\w){''.join(parts)}(?!\w)"
+
+
 async def _artist_patterns(session) -> list[tuple[str, str, re.Pattern]]:
     """(uri, name, whole-phrase pattern) for every artist; cached for a few minutes."""
     global _artists
@@ -61,7 +80,7 @@ async def _artist_patterns(session) -> list[tuple[str, str, re.Pattern]]:
         return _artists[1]
     rows = (await session.execute(select(Artists.uri, Artists.artist_name))).all()
     patterns = [
-        (uri, name, re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE))
+        (uri, name, re.compile(_name_pattern(name), re.IGNORECASE))
         for uri, name in rows
         if name and len(name.strip()) >= MIN_ARTIST_CHARS
     ]
